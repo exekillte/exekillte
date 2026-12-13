@@ -1,16 +1,18 @@
-## Hi there 👋
+# exekillte
 
-<!--
-**exekillte/exekillte** is a ✨ _special_ ✨ repository because its `README.md` (this file) appears on your GitHub profile.
+个人 GitHub 账号。AI 协作者请先读本页路由，**不要遍历所有仓库**。
 
-Here are some ideas to get you started:
+## AI 冷启动阅读顺序
 
-- 🔭 I’m currently working on ...
-- 🌱 I’m currently learning ...
-- 👯 I’m looking to collaborate on ...
-- 🤔 I’m looking for help with ...
-- 💬 Ask me about ...
-- 📫 How to reach me: ...
-- 😄 Pronouns: ...
-- ⚡ Fun fact: ...
--->
+1. **AI 交接与归档仓**（私有，根目录含 `INDEX.md` 与 `PROTOCOL.md`）— 唯一入口。先读其 `INDEX.md`，再按 INDEX 的指针读具体文件；交接协议在 `PROTOCOL.md`。没有该私有仓的访问权限时，停在这里向用户索取入口，不要去猜其他仓库的内容。
+2. **WorkBuddy 交接仓**（私有，仓库描述注明 WorkBuddy）— 仅供 WorkBuddy 的任务交接通道；不是 WorkBuddy 的任务不要读。
+3. **exekillte/Mini-Program**（公开）— 个人小程序代码，与 AI 交接无关；只有代码任务才读。
+4. 其余私有仓库为个人项目：任务没有点名时不要打开。
+
+## 省 token 规则
+
+- 先读路由与 INDEX，再读正文；禁止整仓遍历、禁止逐个打开仓库试探用途。
+- 本页与交接仓 `INDEX.md` 冲突时，以 INDEX 为准（更新更勤）。
+- 引用研究结论时，带上 INDEX 指向的勘误文件（如有）。
+
+<!-- 维护：仓库增减或用途变化时更新本页；最后更新 2026-12-13 -->
