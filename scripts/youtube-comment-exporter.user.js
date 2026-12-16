@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube 评论生态导出（Muse 工作流配套）
 // @namespace    muse.ecology-capture
-// @version      0.5.1
+// @version      0.5.2
 // @description  在 YouTube 视频页一键全量导出评论生态为 JSON（统一 schema ecology-capture/v1）：InnerTube continuation 分页抓全部一级评论 + 每楼全部回复 + 字幕轨转录 + 视频元信息，含覆盖对账与结构诊断。页面上下文同源请求，无配额。SPA 切视频自动取消并重置。
 // @match        https://www.youtube.com/*
 // @run-at       document-idle
@@ -513,7 +513,12 @@
       );
 
       btn.textContent = '抓字幕…';
-      const subRes = await fetchSubtitles(key, ctx, videoId, diag);
+      // 字幕阶段硬上限 15 秒：网络卡顿时超时跳过，绝不阻塞评论抓取（0.5.2）
+      const subRes = await Promise.race([
+        fetchSubtitles(key, ctx, videoId, diag),
+        new Promise((res) => setTimeout(() => res({ subtitles: null, duration: null, error: '字幕超时（15s）跳过' }), 15000)),
+      ]);
+      if (subRes && subRes.error && subRes.error.indexOf('超时') !== -1) diag.captionTimeout = true;
       checkGen();
 
       let comments = [];
