@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube 评论生态导出（Muse 工作流配套）
 // @namespace    muse.ecology-capture
-// @version      0.9.0
+// @version      0.9.2
 // @description  在 YouTube 视频页一键全量导出评论生态为 JSON（统一 schema ecology-capture/v1）：InnerTube continuation 分页抓全部一级评论 + 每楼全部回复 + 字幕轨转录 + 视频元信息，含覆盖对账与结构诊断。页面上下文同源请求，无配额。SPA 切视频自动取消并重置。
 // @match        https://www.youtube.com/*
 // @run-at       document-idle
@@ -796,6 +796,7 @@
         // 双序并集（0.6.0）：热门序分页有深度上限（实测约 55 页），最新序按时间全量翻页；
         // 两序都跑、按 id 合并去重，覆盖率以并集为准。终止原因逐序记录。
         const byId = new Map();
+        const pendingReplyThreads = new Map();
         const threads = [];
         diag.sortRuns = [];
         const collect = (respObj, itemsArr) => {
@@ -806,8 +807,23 @@
             if (it.commentThreadRenderer) {
               const parsed = parseThread(it.commentThreadRenderer, entities, diag);
               if (!parsed) continue;
+              if (parsed.comment.id.includes('.')) {
+                // 回复 id 形如 root.suffix：最新序会把回复线程当一级条目返回，
+                // 直接收录会与根楼里的同一回复重复计数（0.9.1 修复）。改挂根楼 embedded。
+                const rootId = parsed.comment.id.split('.')[0];
+                const rootPrev = byId.get(rootId);
+                if (rootPrev) {
+                  if (!rootPrev.embedded.some((e) => e.comment.id === parsed.comment.id)) rootPrev.embedded.push(parsed);
+                } else {
+                  if (!pendingReplyThreads.has(rootId)) pendingReplyThreads.set(rootId, []);
+                  pendingReplyThreads.get(rootId).push(parsed);
+                }
+                continue;
+              }
               const prev = byId.get(parsed.comment.id);
               if (!prev) {
+                const pend = pendingReplyThreads.get(parsed.comment.id);
+                if (pend) { parsed.embedded.push(...pend); pendingReplyThreads.delete(parsed.comment.id); }
                 byId.set(parsed.comment.id, parsed);
                 threads.push(parsed);
                 added++;
@@ -1022,6 +1038,34 @@
         diag.assurance.high_weight_residual_missing = residual.reduce((s, t) => s + ((t.comment.reply_count || 0) - (t.comment.replies || []).length), 0);
         subFetched = threads.reduce((s, t) => s + (t.comment.replies || []).length, 0);
 
+        // 缺口自检与升级补抓（0.9.2）：总评数与已抓取差太多（缺口率 >5%）时自动升级——
+        // 换新会话全量重跑（双序 + 全部楼回复并集），边际回收太小或达 2 轮上限即停。
+        // 高权重保障是定向补漏，这一层是总量补漏；两层都如实记录。
+        const fetchedNow = () => threads.length + threads.reduce((s, t) => s + (t.comment.replies || []).length, 0);
+        diag.gapAssessment = { threshold: 0.05, escalations: [] };
+        if (reported) {
+          diag.gapAssessment.initial_gap_ratio = Math.round(10000 * (reported - fetchedNow()) / reported) / 10000;
+          for (let esc = 1; esc <= 2; esc++) {
+            const gapRatio = (reported - fetchedNow()) / reported;
+            if (gapRatio <= 0.05) break;
+            setPhase(`缺口 ${(gapRatio * 100).toFixed(1)}% 超阈值，升级补抓第 ${esc} 轮…`);
+            const before = fetchedNow();
+            await refreshSession();
+            await fetchSort(wantNewest);
+            checkGen();
+            await fetchSort(!wantNewest);
+            checkGen();
+            const allWithReplies = threads.filter((t) => t.repliesTokens.length || t.embedded.length);
+            await pool(allWithReplies, 16, async (t) => { await fetchThreadReplies(t); }, () => gen !== runGen);
+            checkGen();
+            const recovered = fetchedNow() - before;
+            diag.gapAssessment.escalations.push({ session: esc, recovered, gap_ratio_after: Math.round(10000 * (reported - fetchedNow()) / reported) / 10000 });
+            if (recovered < Math.max(10, reported * 0.001)) break;
+          }
+          diag.gapAssessment.final_gap_ratio = Math.round(10000 * (reported - fetchedNow()) / reported) / 10000;
+          subFetched = threads.reduce((s, t) => s + (t.comment.replies || []).length, 0);
+        }
+
         comments = threads.map((t) => ({
           id: t.comment.id, author: t.comment.author, author_id: t.comment.author_id,
           text: t.comment.text, like: t.comment.like, published_at: t.comment.published_at,
@@ -1088,6 +1132,8 @@
           reply_short_missing: diag.replyShortMissing || 0,
           reply_short_sample: diag.replyShortSample || null,
           high_weight_assurance: diag.assurance || null,
+          gap_assessment: diag.gapAssessment || null,
+          session_refreshes: diag.sessionRefreshes || 0,
           entity_sample_keys: diag.entitySampleKeys || null,
           entity_props_keys: diag.entityPropsKeys || null,
           entity_toolbar_keys: diag.entityToolbarKeys || null,
