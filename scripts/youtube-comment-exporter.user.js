@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube 评论生态导出（Muse 工作流配套）
 // @namespace    muse.ecology-capture
-// @version      0.5.2
+// @version      0.6.0
 // @description  在 YouTube 视频页一键全量导出评论生态为 JSON（统一 schema ecology-capture/v1）：InnerTube continuation 分页抓全部一级评论 + 每楼全部回复 + 字幕轨转录 + 视频元信息，含覆盖对账与结构诊断。页面上下文同源请求，无配额。SPA 切视频自动取消并重置。
 // @match        https://www.youtube.com/*
 // @run-at       document-idle
@@ -114,7 +114,7 @@
     if (!t) return '';
     if (typeof t === 'string') return t;
     if (t.simpleText) return t.simpleText;
-    if (Array.isArray(t.runs)) return t.runs.map((r) => r.text || '').join('');
+    if (Array.isArray(t.runs)) return t.runs.map((r) => r.text || (r.attachmentRun ? '[附件]' : '')).join('');
     if (t.content) return t.content;
     return '';
   };
@@ -344,12 +344,14 @@
     return null;
   }
 
-  // 实体层 @mention：content.commandRuns 带 startIndex/length 与 browseEndpoint
+  // 实体层 @mention：content.commandRuns 带 startIndex/length 与 browseEndpoint。
+  // browseId 的嵌套路径有多种变体（onTap.innertubeCommand / command / 直接 browseEndpoint），
+  // 在单个 commandRun 内深搜 browseEndpoint，不写死路径（0.6.0）
   function mentionFromCommandRuns(content) {
     const text = (content && content.content) || '';
     for (const cr of (content && content.commandRuns) || []) {
-      const cmd = cr.onTap && cr.onTap.innertubeCommand;
-      const bid = cmd && cmd.browseEndpoint && cmd.browseEndpoint.browseId;
+      const be = find(cr, (o) => o.browseEndpoint && o.browseEndpoint.browseId);
+      const bid = be ? be.browseEndpoint.browseId : null;
       if (!bid) continue;
       const slice = text.slice(cr.startIndex || 0, (cr.startIndex || 0) + (cr.length || 0));
       if (slice.startsWith('@')) return { channel: bid, name: slice };
@@ -357,16 +359,38 @@
     return null;
   }
 
+  // like 解析：空文本=0 赞（写 0），非空解析失败=null 并计数，两者不混同（0.6.0）
+  let likeEmptyZero = 0;
+  let likeParseFail = 0;
+  function parseLike(raw) {
+    if (raw == null || raw === '') { likeEmptyZero++; return 0; }
+    const n = parseCount(raw);
+    if (n == null) { likeParseFail++; return null; }
+    return n;
+  }
+
+  // published_at 拆出「（修改过）」后缀为 is_edited（0.6.0）
+  function splitEdited(text) {
+    const s = String(text || '');
+    const m = s.match(/^(.*?)[\s]*[（(](修改过|edited)[）)]\s*$/i);
+    if (m) return { published_at: m[1].trim(), is_edited: true };
+    return { published_at: s, is_edited: false };
+  }
+
   function parseCommentRenderer(cr) {
     const runs = (cr.contentText && cr.contentText.runs) || [];
     const mention = mentionFromRuns(runs);
+    const ed = splitEdited(runsText(cr.publishedTimeText));
     return {
       id: cr.commentId,
       author: runsText(cr.authorText),
       author_id: cr.authorEndpoint && cr.authorEndpoint.browseEndpoint ? cr.authorEndpoint.browseEndpoint.browseId : null,
       text: runsText(cr.contentText),
-      like: parseCount(runsText(cr.voteCount) || runsText(cr.likeCount)),
-      published_at: runsText(cr.publishedTimeText),
+      like: parseLike(runsText(cr.voteCount) || runsText(cr.likeCount)),
+      published_at: ed.published_at,
+      is_edited: ed.is_edited,
+      is_pinned: !!cr.pinnedCommentBadge,
+      is_hearted: !!cr.creatorHeart,
       reply_count: parseCount(cr.replyCount),
       mention_channel: mention ? mention.channel : null,
       mention_name: mention ? mention.name : null,
@@ -381,14 +405,19 @@
     const text = content.content || runsText(content) || '';
     const mention = mentionFromCommandRuns(content);
     const m = text.match(/^@([\w.\-]{2,60})/);
+    const ed = splitEdited(props.publishedTime || runsText(props.publishedTimeText) || '');
+    const hearted = Object.keys(toolbar).some((k) => /heart/i.test(k) && toolbar[k]);
     return {
       id: props.commentId || p.key || null,
       author: author.displayName || runsText(author.authorText) || '',
       author_id: author.channelId || author.id || null,
-      text,
-      like: parseCount(toolbar.likeCountNotliked != null ? toolbar.likeCountNotliked
+      text: text || (content.attachmentRuns && content.attachmentRuns.length ? '[附件]' : ''),
+      like: parseLike(toolbar.likeCountNotliked != null ? toolbar.likeCountNotliked
         : toolbar.likeCountLiked != null ? toolbar.likeCountLiked : toolbar.likeCount),
-      published_at: props.publishedTime || runsText(props.publishedTimeText) || '',
+      published_at: ed.published_at,
+      is_edited: ed.is_edited,
+      is_pinned: !!(props.pinnedText || p.pinnedText),
+      is_hearted: hearted,
       reply_count: parseCount(toolbar.replyCount != null ? toolbar.replyCount : props.replyCount),
       reply_level: props.replyLevel != null ? props.replyLevel : null,
       mention_channel: mention ? mention.channel : null,
@@ -407,6 +436,7 @@
       if (ent) comment = parseEntity(ent);
       else { diag.parseFailures++; return null; }
       if (vm.toolbar && vm.toolbar.replyCount != null) comment.reply_count = parseCount(vm.toolbar.replyCount);
+      if (vm.pinnedText) comment.is_pinned = true;
     } else if (c.commentViewModel) {
       const ent = entities.get(c.commentViewModel.commentKey);
       if (ent) comment = parseEntity(ent);
@@ -418,7 +448,7 @@
     const rr = thread.replies && thread.replies.commentRepliesRenderer;
     if (rr) {
       const cir = find(rr, (o) => o.continuationItemRenderer);
-      if (cir) repliesToken = cir.continuationItemRenderer.continuationEndpoint.continuationCommand.token;
+      if (cir) repliesToken = tokenFromCir(cir.continuationItemRenderer);
     }
     return { comment, repliesToken };
   }
@@ -469,11 +499,30 @@
     return items;
   }
 
-  function nextToken(items) {
+  // continuation token 提取：回复响应的 continuationItemRenderer 结构与一级不同
+  // （continuationEndpoint 可能缺失，token 藏在 buttonRenderer.command 等处），
+  // 故在该节点内深搜 continuationCommand.token，禁止写死路径（0.6.0 根因修复）
+  function tokenFromCir(cir) {
+    if (!cir) return null;
+    const cc = find(cir, (o) => o.continuationCommand && o.continuationCommand.token);
+    return cc ? cc.continuationCommand.token : null;
+  }
+
+  function nextToken(items, resp, diag) {
     for (let i = items.length - 1; i >= 0; i--) {
       const cir = items[i].continuationItemRenderer;
-      if (cir) return cir.continuationEndpoint.continuationCommand.token;
+      if (cir) {
+        const tok = tokenFromCir(cir);
+        if (tok) { if (diag) diag.tokenVia = 'items'; return tok; }
+      }
     }
+    // items 里没找到：深搜整个响应（防结构变体导致解析丢失误判为自然结束）
+    if (resp) {
+      const cir = find(resp, (o) => o.continuationItemRenderer);
+      const tok = cir ? tokenFromCir(cir.continuationItemRenderer) : null;
+      if (tok) { if (diag) diag.tokenVia = 'deep'; return tok; }
+    }
+    if (diag) diag.tokenVia = null;
     return null;
   }
 
@@ -498,6 +547,8 @@
   async function exportAll(btn, wantNewest, subtitlesOnly) {
     btn.disabled = true;
     retryCount = 0;
+    likeEmptyZero = 0;
+    likeParseFail = 0;
     const gen = ++runGen;
     stopFlag = false;
     const t0 = performance.now();
@@ -525,23 +576,11 @@
       let subFetched = 0;
       let reported = null;
       if (!subtitlesOnly) {
-        let token = await commentsSectionToken(post, videoId, diag);
-        checkGen();
-        if (!token) throw new Error('未找到评论区 continuation（评论可能关闭或页面未加载完）');
-
-        let resp = await post({ continuation: token });
-        checkGen();
-        let items = continuationItems(resp);
-        items.forEach((i) => diag.itemTypes.add(Object.keys(i)[0]));
-        const st = sortTokenFromHeader(items, wantNewest, diag);
-        if (st) {
-          resp = await post({ continuation: st });
-          checkGen();
-          items = continuationItems(resp);
-        }
-
-        const threads = [];
+        // 双序并集（0.6.0）：热门序分页有深度上限（实测约 55 页），最新序按时间全量翻页；
+        // 两序都跑、按 id 合并去重，覆盖率以并集为准。终止原因逐序记录。
         const byId = new Map();
+        const threads = [];
+        diag.sortRuns = [];
         const collect = (respObj, itemsArr) => {
           const entities = entityMap(respObj, diag);
           let added = 0;
@@ -549,41 +588,78 @@
             diag.itemTypes.add(Object.keys(it)[0]);
             if (it.commentThreadRenderer) {
               const parsed = parseThread(it.commentThreadRenderer, entities, diag);
-              if (parsed && !byId.has(parsed.comment.id)) {
+              if (!parsed) continue;
+              const prev = byId.get(parsed.comment.id);
+              if (!prev) {
                 byId.set(parsed.comment.id, parsed);
                 threads.push(parsed);
                 added++;
+              } else {
+                // 并集补全：回复 token 与 reply_count 取更全的一份
+                if (!prev.repliesToken && parsed.repliesToken) prev.repliesToken = parsed.repliesToken;
+                const prc = prev.comment.reply_count || 0;
+                const nrc = parsed.comment.reply_count || 0;
+                if (nrc > prc) prev.comment.reply_count = nrc;
               }
             }
           }
           return added;
         };
-        collect(resp, items);
-        token = nextToken(items);
-        diag.pages = 1;
-        const seenTokens = new Set();
-        let zeroStreak = 0;
-        while (token) {
+
+        const fetchSort = async (newest) => {
+          const run = { sort: newest ? 'time' : 'hot', pages: 0, added: 0, termination: null, last_page_items: 0, token_via_last: null };
+          let token = await commentsSectionToken(post, videoId, diag);
           checkGen();
-          if (seenTokens.has(token)) { diag.tokenLoop = true; break; }
-          seenTokens.add(token);
-          if (diag.pages > 2000) { diag.pageCap = true; break; }
-          resp = await post({ continuation: token });
-          items = continuationItems(resp);
-          const added = collect(resp, items);
-          diag.pages++;
-          token = nextToken(items);
-          // 零新增页容忍：热门序分页偶有整页重复/解析落空，连续 3 页零新增才停（防提前截断）
-          if (added === 0 && token) {
-            zeroStreak++;
-            diag.zeroNewStreak = zeroStreak;
-            if (zeroStreak >= 3) { diag.zeroNewPage = diag.pages; break; }
-          } else {
-            zeroStreak = 0;
+          if (!token) { run.termination = 'no_section_token'; diag.sortRuns.push(run); return; }
+          let resp = await post({ continuation: token });
+          checkGen();
+          let items = continuationItems(resp);
+          items.forEach((i) => diag.itemTypes.add(Object.keys(i)[0]));
+          const st = sortTokenFromHeader(items, newest, diag);
+          if (st) {
+            resp = await post({ continuation: st });
+            checkGen();
+            items = continuationItems(resp);
           }
-          const secs = ((performance.now() - t0) / 1000).toFixed(0);
-          btn.textContent = `抓一级… ${threads.length} 楼 · ${secs}s · 重试 ${retryCount}`;
-        }
+          run.added += collect(resp, items);
+          run.pages = 1;
+          run.last_page_items = items.length;
+          token = nextToken(items, resp, diag);
+          run.token_via_last = diag.tokenVia;
+          const seenTokens = new Set();
+          let zeroStreak = 0;
+          while (token) {
+            checkGen();
+            if (seenTokens.has(token)) { run.termination = 'token_loop'; break; }
+            seenTokens.add(token);
+            if (run.pages > 3000) { run.termination = 'page_cap'; break; }
+            resp = await post({ continuation: token });
+            items = continuationItems(resp);
+            const added = collect(resp, items);
+            run.added += added;
+            run.pages++;
+            run.last_page_items = items.length;
+            token = nextToken(items, resp, diag);
+            run.token_via_last = diag.tokenVia;
+            if (added === 0 && token) {
+              zeroStreak++;
+              if (zeroStreak >= 3) { run.termination = 'zero_new_streak'; break; }
+            } else {
+              zeroStreak = 0;
+            }
+            const secs = ((performance.now() - t0) / 1000).toFixed(0);
+            btn.textContent = `抓一级（${newest ? '最新序' : '热门序'}）… ${threads.length} 楼 · ${secs}s · 重试 ${retryCount}`;
+          }
+          if (!run.termination) run.termination = 'token_absent';
+          diag.sortRuns.push(run);
+        };
+
+        await fetchSort(wantNewest);
+        checkGen();
+        await fetchSort(!wantNewest);
+        checkGen();
+        diag.pages = diag.sortRuns.reduce((s, r) => s + r.pages, 0);
+        if (threads.length === 0) throw new Error('未抓到任何评论（评论可能关闭或页面未加载完）');
 
         // 回复：按楼并行。YouTube 回复为扁平二级（回复的回复靠 @mention 标记），parent=root。
         let doneThreads = 0;
@@ -617,12 +693,19 @@
                 }
                 if (added > 0) diag.replyDeepFallback++;
               }
-              rtok = nextToken(ritems);
+              rtok = nextToken(ritems, rresp, diag);
               if (added === 0 && rtok) { diag.replyZeroPages++; break; }
             }
           } catch (e) {
             diag.replyErrors++;
             if (!diag.replyFirstError) diag.replyFirstError = String(e && e.message || e);
+          }
+          // 逐楼对账：token 耗尽但未达 reply_count 的楼计数（区分服务器少给与解析丢失）
+          const rcExpected = t.comment.reply_count;
+          if (rcExpected != null && subsById.size < rcExpected) {
+            diag.replyShortThreads = (diag.replyShortThreads || 0) + 1;
+            diag.replyShortMissing = (diag.replyShortMissing || 0) + (rcExpected - subsById.size);
+            if (!diag.replyShortSample) diag.replyShortSample = { thread: t.comment.id, expected: rcExpected, fetched: subsById.size, pages: rpages };
           }
           t.comment.replies = [...subsById.values()].map((s) => {
             const dot = s.id.indexOf('.');
@@ -630,6 +713,7 @@
             return {
               id: s.id, author: s.author, author_id: s.author_id, text: s.text,
               like: s.like, published_at: s.published_at,
+              is_edited: !!s.is_edited, is_pinned: !!s.is_pinned, is_hearted: !!s.is_hearted,
               parent: t.comment.id,
               root: t.comment.id,
               mention_channel: s.mention_channel, mention_name: s.mention_name,
@@ -644,6 +728,7 @@
         comments = threads.map((t) => ({
           id: t.comment.id, author: t.comment.author, author_id: t.comment.author_id,
           text: t.comment.text, like: t.comment.like, published_at: t.comment.published_at,
+          is_edited: !!t.comment.is_edited, is_pinned: !!t.comment.is_pinned, is_hearted: !!t.comment.is_hearted,
           reply_count: t.comment.reply_count != null ? t.comment.reply_count : (t.comment.replies ? t.comment.replies.length : 0),
           replies: t.comment.replies || [],
         }));
@@ -670,9 +755,11 @@
           fetched_total: comments.length + subFetched,
           gap: reported == null ? null : reported - (comments.length + subFetched),
           top_level: comments.length, replies: subFetched,
+          orphans: comments.reduce((s, c) => s + c.replies.filter((r) => r.parent !== c.id).length, 0),
           elapsed_seconds: Number(elapsed), retries: retryCount,
-          sort: wantNewest ? 'newest' : 'top',
+          sort: 'union',
         },
+        danmaku: [],
         subtitles: subRes.subtitles || null,
         subtitle_error: subRes.error || null,
         diagnostics: {
@@ -686,6 +773,12 @@
           fresh_token_miss: !!diag.freshTokenMiss, fresh_token_error: diag.freshTokenError || null,
           html_token_miss: !!diag.htmlTokenMiss, html_token_error: diag.htmlTokenError || null,
           caption_source: diag.captionSource || null,
+          caption_timeout: !!diag.captionTimeout,
+          sort_runs: diag.sortRuns || null,
+          like_empty_zero: likeEmptyZero, like_parse_fail: likeParseFail,
+          reply_short_threads: diag.replyShortThreads || 0,
+          reply_short_missing: diag.replyShortMissing || 0,
+          reply_short_sample: diag.replyShortSample || null,
           entity_sample_keys: diag.entitySampleKeys || null,
           entity_props_keys: diag.entityPropsKeys || null,
           entity_toolbar_keys: diag.entityToolbarKeys || null,
