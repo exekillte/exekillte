@@ -1,0 +1,739 @@
+// ==UserScript==
+// @name         YouTube 评论生态导出（Muse 工作流配套）
+// @namespace    muse.ecology-capture
+// @version      0.4.0
+// @description  在 YouTube 视频页一键全量导出评论生态为 JSON（统一 schema ecology-capture/v1）：InnerTube continuation 分页抓全部一级评论 + 每楼全部回复 + 字幕轨转录 + 视频元信息，含覆盖对账与结构诊断。页面上下文同源请求，无配额。SPA 切视频自动取消并重置。
+// @match        https://www.youtube.com/*
+// @run-at       document-idle
+// @grant        none
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  // 单例清理：移除旧版本面板
+  document.querySelectorAll('[data-ecology-exporter]').forEach((el) => el.remove());
+  const oldPanel = document.getElementById('ecology-exporter-panel');
+  if (oldPanel) oldPanel.remove();
+
+  // ---------- 工具 ----------
+  let retryCount = 0;
+  let stopFlag = false;
+  const inflight = new Set();
+  function abortAll() {
+    stopFlag = true;
+    inflight.forEach((c) => { try { c.abort(); } catch (_) {} });
+    inflight.clear();
+  }
+  async function fetchJSON(url, body) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (stopFlag) throw new Error('stopped');
+      const ctrl = new AbortController();
+      inflight.add(ctrl);
+      try {
+        const timer = setTimeout(() => ctrl.abort(), 8000);
+        const r = await fetch(url, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          signal: ctrl.signal,
+        });
+        clearTimeout(timer);
+        if (r.status === 429 || r.status === 403) throw new Error('rate-limit ' + r.status);
+        const j = await r.json();
+        if (j && j.error) throw new Error('api-error ' + (j.error.code || '') + ' ' + (j.error.message || ''));
+        return j;
+      } catch (e) {
+        if (stopFlag) throw new Error('stopped');
+        retryCount++;
+        if (attempt === 2) throw new Error('请求持续失败：' + e.message);
+        await new Promise((res) => setTimeout(res, 600 * 2 ** attempt + Math.random() * 300));
+      } finally {
+        inflight.delete(ctrl);
+      }
+    }
+  }
+
+  async function fetchText(url) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 10000);
+        const r = await fetch(url, { credentials: 'include', signal: ctrl.signal });
+        clearTimeout(timer);
+        if (!r.ok) throw new Error('http ' + r.status);
+        return await r.text();
+      } catch (e) {
+        retryCount++;
+        if (attempt === 2) throw e;
+        await new Promise((res) => setTimeout(res, 600 * 2 ** attempt));
+      }
+    }
+  }
+
+  async function pool(items, conc, fn, shouldStop) {
+    let idx = 0;
+    const workers = Array.from({ length: Math.min(conc, items.length) }, async () => {
+      while (idx < items.length) {
+        if (stopFlag || (shouldStop && shouldStop())) return;
+        const i = idx++;
+        try { await fn(items[i], i); } catch (_) { /* 单项失败不拖死整个池 */ }
+      }
+    });
+    await Promise.all(workers);
+  }
+
+  function find(o, pred) {
+    if (!o || typeof o !== 'object') return null;
+    if (pred(o)) return o;
+    for (const k in o) {
+      const r = find(o[k], pred);
+      if (r) return r;
+    }
+    return null;
+  }
+
+  function parseCount(text) {
+    if (text == null) return null;
+    if (typeof text === 'number') return text;
+    const s = String(text).replace(/,/g, '').trim();
+    const m = s.match(/([\d.]+)\s*([KMB万亿億])?/i);
+    if (!m) return null;
+    let n = parseFloat(m[1]);
+    const unit = (m[2] || '').toUpperCase();
+    if (unit === 'K') n *= 1e3;
+    else if (unit === 'M') n *= 1e6;
+    else if (unit === 'B') n *= 1e9;
+    else if (unit === '万') n *= 1e4;
+    else if (unit === '亿' || unit === '億') n *= 1e8;
+    return Math.round(n);
+  }
+
+  const runsText = (t) => {
+    if (!t) return '';
+    if (typeof t === 'string') return t;
+    if (t.simpleText) return t.simpleText;
+    if (Array.isArray(t.runs)) return t.runs.map((r) => r.text || '').join('');
+    if (t.content) return t.content;
+    return '';
+  };
+
+  // ---------- 页面上下文 ----------
+  const currentVideoId = () => new URLSearchParams(location.search).get('v');
+  const isWatch = () => location.pathname === '/watch' && !!currentVideoId();
+  let runGen = 0;
+
+  function getContext() {
+    const cfg = window.ytcfg;
+    const key = cfg && cfg.get('INNERTUBE_API_KEY');
+    let ctx = cfg && cfg.get('INNERTUBE_CONTEXT');
+    if (!ctx) {
+      ctx = {
+        client: {
+          clientName: 'WEB',
+          clientVersion: (cfg && cfg.get('INNERTUBE_CLIENT_VERSION')) || '2.20250101.00.00',
+          hl: document.documentElement.lang || 'en',
+        },
+      };
+    }
+    return { key, ctx };
+  }
+
+  // 视频元信息：从 fresh next 响应提取（不信 SPA 残留的 ytInitialData）
+  function extractMeta(resp) {
+    if (!resp) return null;
+    const primary = find(resp, (o) => o.videoPrimaryInfoRenderer);
+    const secondary = find(resp, (o) => o.videoSecondaryInfoRenderer);
+    const p = primary && primary.videoPrimaryInfoRenderer;
+    const s = secondary && secondary.videoSecondaryInfoRenderer;
+    if (!p && !s) return null;
+    const owner = s && s.owner && s.owner.videoOwnerRenderer;
+    return {
+      title: p ? runsText(p.title) : null,
+      author: owner ? runsText(owner.title) : null,
+      author_id: owner && owner.navigationEndpoint && owner.navigationEndpoint.browseEndpoint
+        ? owner.navigationEndpoint.browseEndpoint.browseId : null,
+      view_count: p && p.viewCount && p.viewCount.videoViewCountRenderer
+        ? parseCount(runsText(p.viewCount.videoViewCountRenderer.viewCount)) : null,
+      published_at: p ? runsText(p.dateText) : null,
+    };
+  }
+
+  // 评论区 token：优先用当前 videoId 现取（SPA 后 ytInitialData 是旧视频的，B 站串话教训），
+  // ytInitialData 仅作兜底且必须核对其中 videoId 与 URL 一致。
+  async function commentsSectionToken(post, videoId, diag) {
+    try {
+      const resp = await post({ videoId });
+      diag.meta = extractMeta(resp);
+      const sec = find(resp, (o) => o.itemSectionRenderer && o.itemSectionRenderer.targetId === 'comments-section');
+      const cir = sec && find(sec, (o) => o.continuationItemRenderer);
+      if (cir) {
+        diag.tokenSource = 'fresh-next';
+        return cir.continuationItemRenderer.continuationEndpoint.continuationCommand.token;
+      }
+      diag.freshTokenMiss = true;
+    } catch (e) {
+      diag.freshTokenError = e.message;
+    }
+    const data = window.ytInitialData;
+    if (data) {
+      const vidHolder = find(data, (o) => typeof o.videoId === 'string' && o.videoId.length === 11);
+      if (!vidHolder || vidHolder.videoId === videoId) {
+        if (!diag.meta) diag.meta = extractMeta(data);
+        const sec = find(data, (o) => o.itemSectionRenderer && o.itemSectionRenderer.targetId === 'comments-section');
+        const cir = sec && find(sec, (o) => o.continuationItemRenderer);
+        if (cir) {
+          diag.tokenSource = 'ytInitialData';
+          return cir.continuationItemRenderer.continuationEndpoint.continuationCommand.token;
+        }
+      } else {
+        diag.staleInitialData = vidHolder.videoId;
+      }
+    }
+    return null;
+  }
+
+  // ---------- 字幕 ----------
+  function pickCaptionTrack(tracks) {
+    if (!tracks || !tracks.length) return null;
+    const score = (t) => {
+      let sc = 0;
+      if (t.kind !== 'asr') sc += 4;
+      const lang = (t.languageCode || '').toLowerCase();
+      if (lang.startsWith('zh')) sc += 3;
+      else if (lang.startsWith('en')) sc += 2;
+      const name = runsText(t.name);
+      if (/中文|汉语|漢語/.test(name)) sc += 2;
+      return sc;
+    };
+    return [...tracks].sort((a, b) => score(b) - score(a))[0];
+  }
+
+  function parseJson3Captions(text) {
+    let j;
+    try { j = JSON.parse(text); } catch (e) { return null; }
+    if (!j || !Array.isArray(j.events)) return null;
+    const segs = [];
+    for (const ev of j.events) {
+      if (!ev.segs) continue;
+      const t = ev.segs.map((s) => s.utf8 || '').join('').replace(/\n/g, ' ').trim();
+      if (!t) continue;
+      segs.push({
+        start: Math.round((ev.tStartMs || 0)) / 1000,
+        dur: Math.round((ev.dDurationMs || 0)) / 1000,
+        text: t,
+      });
+    }
+    return segs.length ? segs : null;
+  }
+
+  function parseSrv3Captions(text) {
+    if (!text || text.indexOf('<p') === -1) return null;
+    const segs = [];
+    const re = /<p\s+t="(\d+)"\s+d="(\d+)"[^>]*>([\s\S]*?)<\/p>/g;
+    let m;
+    const unesc = (s) => s.replace(/<[^>]+>/g, '')
+      .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+    while ((m = re.exec(text))) {
+      const t = unesc(m[3]).replace(/\n/g, ' ').trim();
+      if (!t) continue;
+      segs.push({ start: Number(m[1]) / 1000, dur: Number(m[2]) / 1000, text: t });
+    }
+    return segs.length ? segs : null;
+  }
+
+  async function fetchSubtitles(key, ctx, videoId, diag) {
+    let tracks = null;
+    let duration = null;
+    try {
+      const player = await fetchJSON(
+        `https://www.youtube.com/youtubei/v1/player?key=${key}&prettyPrint=false`,
+        { context: ctx, videoId }
+      );
+      const cap = player && player.captions && player.captions.playerCaptionsTracklistRenderer;
+      tracks = cap && cap.captionTracks;
+      if (player && player.videoDetails) duration = parseCount(player.videoDetails.lengthSeconds);
+      diag.captionSource = 'player-endpoint';
+    } catch (e) {
+      diag.captionPlayerError = e.message;
+    }
+    if (!tracks || !tracks.length) {
+      const pr = window.ytInitialPlayerResponse;
+      if (pr && pr.videoDetails && pr.videoDetails.videoId === videoId) {
+        const cap = pr.captions && pr.captions.playerCaptionsTracklistRenderer;
+        tracks = cap && cap.captionTracks;
+        duration = parseCount(pr.videoDetails.lengthSeconds);
+        diag.captionSource = 'ytInitialPlayerResponse';
+      }
+    }
+    if (!tracks || !tracks.length) return { subtitles: null, duration, error: '无字幕轨（或 player 响应未返回字幕列表）' };
+    const track = pickCaptionTrack(tracks);
+    const available = tracks.map((t) => ({
+      language: t.languageCode, kind: t.kind || 'manual', name: runsText(t.name),
+    }));
+    const base = track.baseUrl;
+    const withFmt = (fmt) => base + (base.includes('?') ? '&' : '?') + 'fmt=' + fmt;
+    let segments = null;
+    try { segments = parseJson3Captions(await fetchText(withFmt('json3'))); } catch (e) { diag.captionJson3Error = e.message; }
+    if (!segments) {
+      try { segments = parseSrv3Captions(await fetchText(withFmt('srv3'))); } catch (e) { diag.captionSrv3Error = e.message; }
+    }
+    if (!segments) return { subtitles: null, duration, error: '字幕轨存在但内容拉取失败', available };
+    return {
+      duration,
+      subtitles: {
+        track: { language: track.languageCode, kind: track.kind || 'manual', name: runsText(track.name) },
+        tracks_available: available,
+        segments,
+        plain_text: segments.map((s) => s.text).join('\n'),
+      },
+    };
+  }
+
+  // ---------- 响应解析（双格式：commentRenderer 与 commentViewModel 实体层） ----------
+  function entityMap(resp, diag) {
+    const map = new Map();
+    const muts = resp && resp.frameworkUpdates && resp.frameworkUpdates.entityBatchUpdate
+      ? resp.frameworkUpdates.entityBatchUpdate.mutations || []
+      : [];
+    for (const m of muts) {
+      const p = m.payload && m.payload.commentEntityPayload;
+      if (p) {
+        if (p.key) map.set(p.key, p);
+        if (m.entityKey) map.set(m.entityKey, p);
+        if (!diag.entitySampleKeys) diag.entitySampleKeys = Object.keys(p);
+        if (!diag.entityPropsKeys && p.properties) diag.entityPropsKeys = Object.keys(p.properties);
+        if (!diag.entityToolbarKeys && p.toolbar) diag.entityToolbarKeys = Object.keys(p.toolbar);
+        if (!diag.entityAuthorKeys && p.author) diag.entityAuthorKeys = Object.keys(p.author);
+        if (!diag.entitySample) diag.entitySample = JSON.stringify(p).slice(0, 1500);
+      } else if (m.payload && !diag.mutationPayloadTypes) {
+        diag.mutationPayloadTypes = Object.keys(m.payload);
+      }
+    }
+    return map;
+  }
+
+  function mentionFromRuns(runs) {
+    for (const r of runs || []) {
+      const bid = r.navigationEndpoint && r.navigationEndpoint.browseEndpoint && r.navigationEndpoint.browseEndpoint.browseId;
+      if (bid && (r.text || '').startsWith('@')) return { channel: bid, name: r.text };
+    }
+    return null;
+  }
+
+  // 实体层 @mention：content.commandRuns 带 startIndex/length 与 browseEndpoint
+  function mentionFromCommandRuns(content) {
+    const text = (content && content.content) || '';
+    for (const cr of (content && content.commandRuns) || []) {
+      const cmd = cr.onTap && cr.onTap.innertubeCommand;
+      const bid = cmd && cmd.browseEndpoint && cmd.browseEndpoint.browseId;
+      if (!bid) continue;
+      const slice = text.slice(cr.startIndex || 0, (cr.startIndex || 0) + (cr.length || 0));
+      if (slice.startsWith('@')) return { channel: bid, name: slice };
+    }
+    return null;
+  }
+
+  function parseCommentRenderer(cr) {
+    const runs = (cr.contentText && cr.contentText.runs) || [];
+    const mention = mentionFromRuns(runs);
+    return {
+      id: cr.commentId,
+      author: runsText(cr.authorText),
+      author_id: cr.authorEndpoint && cr.authorEndpoint.browseEndpoint ? cr.authorEndpoint.browseEndpoint.browseId : null,
+      text: runsText(cr.contentText),
+      like: parseCount(runsText(cr.voteCount) || runsText(cr.likeCount)),
+      published_at: runsText(cr.publishedTimeText),
+      reply_count: parseCount(cr.replyCount),
+      mention_channel: mention ? mention.channel : null,
+      mention_name: mention ? mention.name : null,
+    };
+  }
+
+  function parseEntity(p) {
+    const props = p.properties || {};
+    const author = p.author || {};
+    const toolbar = p.toolbar || {};
+    const content = props.content || {};
+    const text = content.content || runsText(content) || '';
+    const mention = mentionFromCommandRuns(content);
+    const m = text.match(/^@([\w.\-]{2,60})/);
+    return {
+      id: props.commentId || p.key || null,
+      author: author.displayName || runsText(author.authorText) || '',
+      author_id: author.channelId || author.id || null,
+      text,
+      like: parseCount(toolbar.likeCountNotliked != null ? toolbar.likeCountNotliked
+        : toolbar.likeCountLiked != null ? toolbar.likeCountLiked : toolbar.likeCount),
+      published_at: props.publishedTime || runsText(props.publishedTimeText) || '',
+      reply_count: parseCount(toolbar.replyCount != null ? toolbar.replyCount : props.replyCount),
+      reply_level: props.replyLevel != null ? props.replyLevel : null,
+      mention_channel: mention ? mention.channel : null,
+      mention_name: mention ? mention.name : (m ? '@' + m[1] : null),
+    };
+  }
+
+  function parseThread(thread, entities, diag) {
+    let comment = null;
+    const c = thread.comment || {};
+    if (c.commentRenderer) {
+      comment = parseCommentRenderer(c.commentRenderer);
+    } else if (thread.commentViewModel && thread.commentViewModel.commentViewModel) {
+      const vm = thread.commentViewModel.commentViewModel;
+      const ent = entities.get(vm.commentKey);
+      if (ent) comment = parseEntity(ent);
+      else { diag.parseFailures++; return null; }
+      if (vm.toolbar && vm.toolbar.replyCount != null) comment.reply_count = parseCount(vm.toolbar.replyCount);
+    } else if (c.commentViewModel) {
+      const ent = entities.get(c.commentViewModel.commentKey);
+      if (ent) comment = parseEntity(ent);
+      else { diag.parseFailures++; return null; }
+    }
+    if (!comment || !comment.id) { diag.parseFailures++; return null; }
+    if (!diag.threadSampleKeys) diag.threadSampleKeys = Object.keys(thread);
+    let repliesToken = null;
+    const rr = thread.replies && thread.replies.commentRepliesRenderer;
+    if (rr) {
+      const cir = find(rr, (o) => o.continuationItemRenderer);
+      if (cir) repliesToken = cir.continuationItemRenderer.continuationEndpoint.continuationCommand.token;
+    }
+    return { comment, repliesToken };
+  }
+
+  function parseReplyItem(item, entities, diag) {
+    if (item.commentRenderer) return parseCommentRenderer(item.commentRenderer);
+    if (item.comment && item.comment.commentRenderer) return parseCommentRenderer(item.comment.commentRenderer);
+    const vmHolder = item.commentViewModel || (item.comment && item.comment.commentViewModel);
+    if (vmHolder) {
+      const vm = vmHolder.commentViewModel || vmHolder;
+      const ent = entities.get(vm.commentKey);
+      if (ent) return parseEntity(ent);
+      diag.parseFailures++;
+      return null;
+    }
+    return null;
+  }
+
+  // 兜底：continuationItems 解析为 0 时，深搜整个响应里的评论条目
+  function deepCollectReplies(resp, entities, diag) {
+    const out = [];
+    const seen = new Set();
+    (function walk(o) {
+      if (!o || typeof o !== 'object') return;
+      if (o.commentRenderer && o.commentRenderer.commentId && !seen.has(o.commentRenderer.commentId)) {
+        seen.add(o.commentRenderer.commentId);
+        const c = parseCommentRenderer(o.commentRenderer);
+        if (c) out.push(c);
+      }
+      const vm = o.commentViewModel && o.commentViewModel.commentKey ? o.commentViewModel : null;
+      if (vm && !seen.has(vm.commentKey)) {
+        seen.add(vm.commentKey);
+        const ent = entities.get(vm.commentKey);
+        if (ent) { const c = parseEntity(ent); if (c) out.push(c); }
+      }
+      for (const k in o) walk(o[k]);
+    })(resp);
+    return out;
+  }
+
+  function continuationItems(resp) {
+    const eps = (resp && resp.onResponseReceivedEndpoints) || [];
+    let items = [];
+    for (const ep of eps) {
+      const cmd = ep.reloadContinuationItemsCommand || ep.appendContinuationItemsAction;
+      if (cmd && cmd.continuationItems) items = items.concat(cmd.continuationItems);
+    }
+    return items;
+  }
+
+  function nextToken(items) {
+    for (let i = items.length - 1; i >= 0; i--) {
+      const cir = items[i].continuationItemRenderer;
+      if (cir) return cir.continuationEndpoint.continuationCommand.token;
+    }
+    return null;
+  }
+
+  function sortTokenFromHeader(items, wantNewest, diag) {
+    const hdr = find(items, (o) => o.commentsHeaderRenderer);
+    if (!hdr) return null;
+    const h = hdr.commentsHeaderRenderer;
+    if (h.countText) diag.reportedCountText = runsText(h.countText);
+    const menu = h.sortMenu && h.sortMenu.sortFilterSubMenuRenderer;
+    if (!menu || !menu.subMenuItems) return null;
+    diag.sortItems = menu.subMenuItems.map((it) => ({ title: runsText(it.title), selected: !!it.selected }));
+    const pick = menu.subMenuItems.find((it) => {
+      const t = runsText(it.title);
+      return wantNewest ? /newest|最新/i.test(t) : /top|热门|最热门/i.test(t);
+    }) || menu.subMenuItems[wantNewest ? 1 : 0];
+    return pick && pick.serviceEndpoint && pick.serviceEndpoint.continuationCommand
+      ? pick.serviceEndpoint.continuationCommand.token
+      : null;
+  }
+
+  // ---------- 主抓取 ----------
+  async function exportAll(btn, wantNewest, subtitlesOnly) {
+    btn.disabled = true;
+    retryCount = 0;
+    const gen = ++runGen;
+    stopFlag = false;
+    const t0 = performance.now();
+    const checkGen = () => { if (gen !== runGen) throw new Error('已取消（切换视频或手动停止）'); };
+    const diag = { parseFailures: 0, itemTypes: new Set(), pages: 0, replyPages: 0, parentMismatch: 0, replyErrors: 0, replyZeroPages: 0, replyDeepFallback: 0, replyFirstError: null, replyRespSampleKeys: null, replyItemSampleKeys: null };
+    try {
+      const videoId = currentVideoId();
+      const { key, ctx } = getContext();
+      if (!key) throw new Error('未取得 INNERTUBE_API_KEY（页面未完全加载？刷新后再试）');
+      const post = (body) => fetchJSON(
+        `https://www.youtube.com/youtubei/v1/next?key=${key}&prettyPrint=false`,
+        { context: ctx, ...body }
+      );
+
+      btn.textContent = '抓字幕…';
+      const subRes = await fetchSubtitles(key, ctx, videoId, diag);
+      checkGen();
+
+      let comments = [];
+      let subFetched = 0;
+      let reported = null;
+      if (!subtitlesOnly) {
+        let token = await commentsSectionToken(post, videoId, diag);
+        checkGen();
+        if (!token) throw new Error('未找到评论区 continuation（评论可能关闭或页面未加载完）');
+
+        let resp = await post({ continuation: token });
+        checkGen();
+        let items = continuationItems(resp);
+        items.forEach((i) => diag.itemTypes.add(Object.keys(i)[0]));
+        const st = sortTokenFromHeader(items, wantNewest, diag);
+        if (st) {
+          resp = await post({ continuation: st });
+          checkGen();
+          items = continuationItems(resp);
+        }
+
+        const threads = [];
+        const byId = new Map();
+        const collect = (respObj, itemsArr) => {
+          const entities = entityMap(respObj, diag);
+          let added = 0;
+          for (const it of itemsArr) {
+            diag.itemTypes.add(Object.keys(it)[0]);
+            if (it.commentThreadRenderer) {
+              const parsed = parseThread(it.commentThreadRenderer, entities, diag);
+              if (parsed && !byId.has(parsed.comment.id)) {
+                byId.set(parsed.comment.id, parsed);
+                threads.push(parsed);
+                added++;
+              }
+            }
+          }
+          return added;
+        };
+        collect(resp, items);
+        token = nextToken(items);
+        diag.pages = 1;
+        const seenTokens = new Set();
+        while (token) {
+          checkGen();
+          if (seenTokens.has(token)) { diag.tokenLoop = true; break; }
+          seenTokens.add(token);
+          if (diag.pages > 2000) { diag.pageCap = true; break; }
+          resp = await post({ continuation: token });
+          items = continuationItems(resp);
+          const added = collect(resp, items);
+          diag.pages++;
+          token = nextToken(items);
+          if (added === 0 && token) { diag.zeroNewPage = diag.pages; break; }
+          const secs = ((performance.now() - t0) / 1000).toFixed(0);
+          btn.textContent = `抓一级… ${threads.length} 楼 · ${secs}s · 重试 ${retryCount}`;
+        }
+
+        // 回复：按楼并行。YouTube 回复为扁平二级（回复的回复靠 @mention 标记），parent=root。
+        let doneThreads = 0;
+        const withReplies = threads.filter((t) => t.repliesToken);
+        await pool(withReplies, 8, async (t) => {
+          const subsById = new Map();
+          let rtok = t.repliesToken;
+          const seenR = new Set();
+          let rpages = 0;
+          try {
+            while (rtok && !stopFlag && gen === runGen) {
+              if (seenR.has(rtok) || rpages >= 30) break;
+              seenR.add(rtok);
+              const rresp = await post({ continuation: rtok });
+              rpages++;
+              const entities = entityMap(rresp, diag);
+              const ritems = continuationItems(rresp);
+              diag.replyPages++;
+              if (!diag.replyRespSampleKeys) diag.replyRespSampleKeys = Object.keys(rresp || {});
+              let added = 0;
+              for (const it of ritems) {
+                diag.itemTypes.add(Object.keys(it)[0]);
+                if (!diag.replyItemSampleKeys) diag.replyItemSampleKeys = Object.keys(it);
+                const rc = parseReplyItem(it, entities, diag);
+                if (rc && rc.id && !subsById.has(rc.id)) { subsById.set(rc.id, rc); added++; }
+              }
+              if (added === 0) {
+                const deep = deepCollectReplies(rresp, entities, diag);
+                for (const rc of deep) {
+                  if (rc && rc.id && rc.id !== t.comment.id && !subsById.has(rc.id)) { subsById.set(rc.id, rc); added++; }
+                }
+                if (added > 0) diag.replyDeepFallback++;
+              }
+              rtok = nextToken(ritems);
+              if (added === 0 && rtok) { diag.replyZeroPages++; break; }
+            }
+          } catch (e) {
+            diag.replyErrors++;
+            if (!diag.replyFirstError) diag.replyFirstError = String(e && e.message || e);
+          }
+          t.comment.replies = [...subsById.values()].map((s) => {
+            const dot = s.id.indexOf('.');
+            if (dot > 0 && s.id.slice(0, dot) !== t.comment.id) diag.parentMismatch++;
+            return {
+              id: s.id, author: s.author, author_id: s.author_id, text: s.text,
+              like: s.like, published_at: s.published_at,
+              parent: t.comment.id,
+              root: t.comment.id,
+              mention_channel: s.mention_channel, mention_name: s.mention_name,
+            };
+          });
+          subFetched += t.comment.replies.length;
+          doneThreads++;
+          btn.textContent = `抓回复… ${doneThreads}/${withReplies.length} 楼 · 已抓 ${subFetched}`;
+        }, () => gen !== runGen);
+        checkGen();
+
+        comments = threads.map((t) => ({
+          id: t.comment.id, author: t.comment.author, author_id: t.comment.author_id,
+          text: t.comment.text, like: t.comment.like, published_at: t.comment.published_at,
+          reply_count: t.comment.reply_count != null ? t.comment.reply_count : (t.comment.replies ? t.comment.replies.length : 0),
+          replies: t.comment.replies || [],
+        }));
+        reported = parseCount(diag.reportedCountText);
+      } else if (!diag.meta) {
+        await commentsSectionToken(post, videoId, diag).catch(() => null);
+      }
+
+      const elapsed = ((performance.now() - t0) / 1000).toFixed(1);
+      const meta = diag.meta || {};
+      const payload = {
+        schema: 'ecology-capture/v1',
+        platform: 'youtube',
+        content: {
+          id: videoId, url: `https://www.youtube.com/watch?v=${videoId}`,
+          title: meta.title || null, author: meta.author || null, author_id: meta.author_id || null,
+          view_count: meta.view_count != null ? meta.view_count : null,
+          published_at: meta.published_at || null,
+          duration_seconds: subRes.duration != null ? subRes.duration : null,
+        },
+        captured_at: new Date().toISOString(),
+        coverage: subtitlesOnly ? null : {
+          reported_total: reported,
+          fetched_total: comments.length + subFetched,
+          gap: reported == null ? null : reported - (comments.length + subFetched),
+          top_level: comments.length, replies: subFetched,
+          elapsed_seconds: Number(elapsed), retries: retryCount,
+          sort: wantNewest ? 'newest' : 'top',
+        },
+        subtitles: subRes.subtitles || null,
+        subtitle_error: subRes.error || null,
+        diagnostics: {
+          pages: diag.pages, reply_pages: diag.replyPages,
+          item_types: [...diag.itemTypes], parse_failures: diag.parseFailures,
+          parent_mismatch: diag.parentMismatch,
+          token_source: diag.tokenSource || null,
+          stale_initial_data: diag.staleInitialData || null,
+          token_loop: !!diag.tokenLoop, page_cap: !!diag.pageCap,
+          caption_source: diag.captionSource || null,
+          entity_sample_keys: diag.entitySampleKeys || null,
+          entity_props_keys: diag.entityPropsKeys || null,
+          entity_toolbar_keys: diag.entityToolbarKeys || null,
+          entity_author_keys: diag.entityAuthorKeys || null,
+          entity_sample: diag.entitySample || null,
+          thread_sample_keys: diag.threadSampleKeys || null,
+          reply_errors: diag.replyErrors, reply_zero_pages: diag.replyZeroPages,
+          reply_deep_fallback: diag.replyDeepFallback,
+          reply_first_error: diag.replyFirstError,
+          reply_resp_sample_keys: diag.replyRespSampleKeys,
+          reply_item_sample_keys: diag.replyItemSampleKeys,
+          sort_items: diag.sortItems || null,
+          client_version: ctx.client && ctx.client.clientVersion,
+        },
+        comments,
+      };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = subtitlesOnly ? `youtube-subtitles-${videoId}.json` : `youtube-ecology-${videoId}.json`;
+      a.click();
+      const subNote = subRes.subtitles ? `字幕 ${subRes.subtitles.segments.length} 段` : '无字幕';
+      btn.textContent = subtitlesOnly
+        ? `完成：${subNote}，${elapsed}s（点我再抓一次）`
+        : `完成：一级 ${comments.length} + 回复 ${subFetched} = ${comments.length + subFetched} 条 · ${subNote}，${elapsed}s（点我再抓一次）`;
+    } catch (e) {
+      btn.textContent = '抓取失败：' + e.message;
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  // ---------- UI 与 SPA 监视 ----------
+  const panel = document.createElement('div');
+  panel.id = 'ecology-exporter-panel';
+  panel.dataset.ecologyExporter = 'youtube-0.4.0';
+  panel.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:99999;display:flex;gap:8px;';
+  const mkBtn = (label, newest, subsOnly) => {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.dataset.label = label;
+    b.style.cssText = 'padding:10px 14px;background:#c00;color:#fff;border:none;border-radius:8px;cursor:pointer;font-size:14px;';
+    b.onclick = () => exportAll(b, newest, subsOnly);
+    return b;
+  };
+  const btnTop = mkBtn('全量导出（热门序）', false, false);
+  const btnNew = mkBtn('全量导出（最新序）', true, false);
+  const btnSub = mkBtn('仅字幕', false, true);
+  const btnStop = document.createElement('button');
+  btnStop.textContent = '停止';
+  btnStop.style.cssText = 'padding:10px 10px;background:#555;color:#fff;border:none;border-radius:8px;cursor:pointer;font-size:14px;';
+  btnStop.onclick = () => {
+    runGen++;
+    abortAll();
+    [btnTop, btnNew, btnSub].forEach((b) => { b.disabled = false; b.textContent = b.dataset.label; });
+  };
+  panel.appendChild(btnTop);
+  panel.appendChild(btnNew);
+  panel.appendChild(btnSub);
+  panel.appendChild(btnStop);
+  document.body.appendChild(panel);
+
+  function syncPanel() {
+    panel.style.display = isWatch() ? 'flex' : 'none';
+  }
+  let lastVideoId = currentVideoId();
+  function onNav() {
+    const v = currentVideoId();
+    if (v !== lastVideoId) {
+      lastVideoId = v;
+      runGen++;
+      abortAll();
+      [btnTop, btnNew, btnSub].forEach((b) => { b.disabled = false; b.textContent = b.dataset.label; });
+    }
+    syncPanel();
+  }
+  document.addEventListener('yt-navigate-finish', onNav);
+  setInterval(onNav, 500);
+  syncPanel();
+
+  // 测试钩子（离线验收用，不影响页面功能）
+  window.__ecologyYT = {
+    parseCount, parseEntity, parseCommentRenderer, parseThread, parseReplyItem,
+    entityMap, continuationItems, nextToken, sortTokenFromHeader,
+    parseJson3Captions, parseSrv3Captions, pickCaptionTrack, extractMeta,
+    mentionFromCommandRuns,
+  };
+})();
