@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube 评论生态导出（Muse 工作流配套）
 // @namespace    muse.ecology-capture
-// @version      0.6.1
+// @version      0.6.2
 // @description  在 YouTube 视频页一键全量导出评论生态为 JSON（统一 schema ecology-capture/v1）：InnerTube continuation 分页抓全部一级评论 + 每楼全部回复 + 字幕轨转录 + 视频元信息，含覆盖对账与结构诊断。页面上下文同源请求，无配额。SPA 切视频自动取消并重置。
 // @match        https://www.youtube.com/*
 // @run-at       document-idle
@@ -554,6 +554,15 @@
     const t0 = performance.now();
     const checkGen = () => { if (gen !== runGen) throw new Error('已取消（切换视频或手动停止）'); };
     const diag = { parseFailures: 0, itemTypes: new Set(), pages: 0, replyPages: 0, parentMismatch: 0, replyErrors: 0, replyZeroPages: 0, replyDeepFallback: 0, replyFirstError: null, replyRespSampleKeys: null, replyItemSampleKeys: null };
+    // 心跳进度（0.6.2）：每个阶段都更新按钮文字（含秒表），网络慢时也看得见在动，
+    // 不再出现「点了没反应」的假死外观；阶段名由各步骤写入 phase。
+    let phase = '启动…';
+    const heartbeat = setInterval(() => {
+      if (gen !== runGen) return;
+      const secs = ((performance.now() - t0) / 1000).toFixed(0);
+      btn.textContent = `${phase} · ${secs}s · 重试 ${retryCount}`;
+    }, 1000);
+    const setPhase = (p) => { phase = p; const secs = ((performance.now() - t0) / 1000).toFixed(0); btn.textContent = `${p} · ${secs}s · 重试 ${retryCount}`; };
     try {
       const videoId = currentVideoId();
       const { key, ctx } = getContext();
@@ -567,7 +576,7 @@
       // 仅字幕模式除外（它本来就只抓字幕）。硬上限 15 秒，超时跳过。
       let subRes = { subtitles: null, duration: null, error: null };
       const fetchSubsCapped = async () => {
-        btn.textContent = '抓字幕…';
+        setPhase('抓字幕…');
         const r = await Promise.race([
           fetchSubtitles(key, ctx, videoId, diag),
           new Promise((res) => setTimeout(() => res({ subtitles: null, duration: null, error: '字幕超时（15s）跳过' }), 15000)),
@@ -616,6 +625,7 @@
 
         const fetchSort = async (newest) => {
           const run = { sort: newest ? 'time' : 'hot', pages: 0, added: 0, termination: null, last_page_items: 0, token_via_last: null };
+          setPhase(`取评论入口（${newest ? '最新序' : '热门序'}）…`);
           let token = await commentsSectionToken(post, videoId, diag);
           checkGen();
           if (!token) { run.termination = 'no_section_token'; diag.sortRuns.push(run); return; }
@@ -655,8 +665,7 @@
             } else {
               zeroStreak = 0;
             }
-            const secs = ((performance.now() - t0) / 1000).toFixed(0);
-            btn.textContent = `抓一级（${newest ? '最新序' : '热门序'}）… ${threads.length} 楼 · ${secs}s · 重试 ${retryCount}`;
+            setPhase(`抓一级（${newest ? '最新序' : '热门序'}）… ${threads.length} 楼`);
           }
           if (!run.termination) run.termination = 'token_absent';
           diag.sortRuns.push(run);
@@ -729,7 +738,7 @@
           });
           subFetched += t.comment.replies.length;
           doneThreads++;
-          btn.textContent = `抓回复… ${doneThreads}/${withReplies.length} 楼 · 已抓 ${subFetched}`;
+          setPhase(`抓回复… ${doneThreads}/${withReplies.length} 楼 · 已抓 ${subFetched}`);
         }, () => gen !== runGen);
         checkGen();
 
@@ -819,6 +828,7 @@
     } catch (e) {
       btn.textContent = '抓取失败：' + e.message;
     } finally {
+      clearInterval(heartbeat);
       btn.disabled = false;
     }
   }
