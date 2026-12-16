@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube 评论生态导出（Muse 工作流配套）
 // @namespace    muse.ecology-capture
-// @version      0.8.0
+// @version      0.9.0
 // @description  在 YouTube 视频页一键全量导出评论生态为 JSON（统一 schema ecology-capture/v1）：InnerTube continuation 分页抓全部一级评论 + 每楼全部回复 + 字幕轨转录 + 视频元信息，含覆盖对账与结构诊断。页面上下文同源请求，无配额。SPA 切视频自动取消并重置。
 // @match        https://www.youtube.com/*
 // @run-at       document-idle
@@ -698,7 +698,7 @@
     const topN = (m, k) => [...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, k).map(([a, c]) => [authorName.get(a) || a, c]);
     const summary = {
       totals: { comments: n, top_level: comments.length, replies: n - comments.length, unique_authors: authorN.size, authors_ge3: [...authorN.values()].filter((v) => v >= 3).length, threads_with_replies: comments.filter((t) => t.replies.length).length },
-      like_distribution: { median: pct(0.5), p90: pct(0.9), p99: pct(0.99), max: maxLike, zero_ratio: n ? Math.round(1000 * likesSorted.filter((x) => x === 0).length / n) / 1000 : 0 },
+      like_distribution: { median: pct(0.5), p90: pct(0.9), p99: pct(0.99), max: maxLike, zero_ratio: n ? Math.round(1000 * likesSorted.filter((x) => x === 0).length / n) / 1000 : 0, like_mass: likesSorted.reduce((s, x) => s + x, 0), high_like_count: likesSorted.filter((x) => x >= 100).length },
       depth_distribution: depthDist,
       top_threads: threadsSorted.slice(0, 10).map((t) => ({ id: t.id, author: t.author, like: t.like || 0, replies: t.weights.thread_replies, max_depth: t.weights.thread_max_depth, thread_w: t.weights.thread_w, controversy: t.weights.controversy, excerpt: (t.text || '').slice(0, 80) })),
       top_authors_by_count: topN(authorN, 10),
@@ -750,12 +750,27 @@
     const setPhase = (p) => { phase = p; const secs = ((performance.now() - t0) / 1000).toFixed(0); btn.textContent = `${p} · ${secs}s · 重试 ${retryCount}`; };
     try {
       const videoId = currentVideoId();
-      const { key, ctx } = getContext();
+      let { key, ctx } = getContext();
       if (!key) throw new Error('未取得 INNERTUBE_API_KEY（页面未完全加载？刷新后再试）');
       const post = (body) => fetchJSON(
         `https://www.youtube.com/youtubei/v1/next?key=${key}&prettyPrint=false`,
         { context: ctx, ...body }
       );
+      // 会话刷新（0.9.0）：匿名会话的最新序分页深度有方差（实测 60 页截断 vs 436 页完整），
+      // 截断会话里重跑排序拿不到新数据，必须换新会话（新 visitorData）再跑。
+      const refreshSession = async () => {
+        try {
+          const html = await fetchText(`https://www.youtube.com/watch?v=${videoId}`);
+          const cm = html.match(/"INNERTUBE_CONTEXT":(\{.*?\}),"INNERTUBE_CONTEXT_CLIENT_NAME"/s);
+          if (cm) ctx = JSON.parse(cm[1]);
+          const km = html.match(/"INNERTUBE_API_KEY":"([^"]+)"/);
+          if (km) key = km[1];
+          const im = html.match(/var ytInitialData = (\{.*?\});<\/script>/s) || html.match(/ytInitialData\s*=\s*(\{.*?\});/s);
+          if (im) window.ytInitialData = JSON.parse(im[1]);
+          diag.sessionRefreshes = (diag.sessionRefreshes || 0) + 1;
+          return true;
+        } catch (e) { diag.sessionRefreshError = String(e && e.message || e); return false; }
+      };
 
       // 字幕改到评论抓完之后再抓（0.6.1）：评论是主产出，字幕阶段的任何卡顿都不许挡在前面。
       // 仅字幕模式除外（它本来就只抓字幕）。硬上限 15 秒，超时跳过。
@@ -863,6 +878,19 @@
         checkGen();
         await fetchSort(!wantNewest);
         checkGen();
+        // 截断守卫（0.9.0）：大视频一级数远低于页面总数比例 => 本会话分页被截断，换会话重跑
+        reported = parseCount(diag.reportedCountText);
+        for (let guard = 0; guard < 2; guard++) {
+          if (!(reported > 1000 && threads.length < reported * 0.25)) break;
+          setPhase(`检测到会话截断（${threads.length}/${reported}），换会话重跑…`);
+          if (!(await refreshSession())) break;
+          const beforeN = threads.length;
+          await fetchSort(wantNewest);
+          checkGen();
+          await fetchSort(!wantNewest);
+          checkGen();
+          if (threads.length <= beforeN) break;
+        }
         diag.pages = diag.sortRuns.reduce((s, r) => s + r.pages, 0);
         if (threads.length === 0) throw new Error('未抓到任何评论（评论可能关闭或页面未加载完）');
 
@@ -871,8 +899,10 @@
         // parent 记录真实父级（回复的回复），root 为一级楼 id。
         let doneThreads = 0;
         const withReplies = threads.filter((t) => t.repliesTokens.length || t.embedded.length);
-        await pool(withReplies, 16, async (t) => {
+        // 单楼回复抓取（可重入：已有回复先入账，保障轮次并集补漏）
+        const fetchThreadReplies = async (t) => {
           const subsById = new Map(); // id -> {...comment, _parent}
+          for (const r of t.comment.replies || []) subsById.set(r.id, { ...r, _parent: r.parent });
           const addSub = (c, parentId) => {
             if (c && c.id && c.id !== t.comment.id && !subsById.has(c.id)) { c._parent = parentId; subsById.set(c.id, c); return true; }
             return false;
@@ -932,7 +962,8 @@
           }
           // 逐楼对账：token 耗尽但未达 reply_count 的楼计数（区分服务器少给与解析丢失）
           const rcExpected = t.comment.reply_count;
-          if (rcExpected != null && subsById.size < rcExpected) {
+          if (!t._shortCounted && rcExpected != null && subsById.size < rcExpected) {
+            t._shortCounted = true;
             diag.replyShortThreads = (diag.replyShortThreads || 0) + 1;
             diag.replyShortMissing = (diag.replyShortMissing || 0) + (rcExpected - subsById.size);
             if (!diag.replyShortSample) diag.replyShortSample = { thread: t.comment.id, expected: rcExpected, fetched: subsById.size, pages: rpages };
@@ -949,11 +980,47 @@
               mention_channel: s.mention_channel, mention_name: s.mention_name,
             };
           });
-          subFetched += t.comment.replies.length;
+          return subsById.size;
+        };
+        await pool(withReplies, 16, async (t) => {
+          await fetchThreadReplies(t);
           doneThreads++;
-          setPhase(`抓回复… ${doneThreads}/${withReplies.length} 楼 · 已抓 ${subFetched}`);
+          setPhase(`抓回复… ${doneThreads}/${withReplies.length} 楼`);
         }, () => gen !== runGen);
         checkGen();
+
+        // 高权重保障（0.9.0）：回复有缺口且权重潜力高的楼（期望回复>=20 或楼赞数>=100）
+        // 做定向补抓轮次：重跑双序拿新 token，再对目标楼并集补漏；低权重缺口放行。
+        // 云端实测：匿名会话下服务器对少数深层回复一致少给，多轮收敛后残差即服务器侧上限，
+        // 残差如实记录（加权覆盖率见 coverage.like_mass 与 diagnostics.high_weight_assurance）。
+        const threadLikesOf = (t) => (t.comment.like || 0) + (t.comment.replies || []).reduce((s, r) => s + (r.like || 0), 0);
+        const shortHighWeight = () => threads.filter((t) => {
+          const exp = t.comment.reply_count || 0;
+          const got = (t.comment.replies || []).length;
+          return exp > got && (exp >= 20 || threadLikesOf(t) >= 100);
+        });
+        diag.assurance = { rounds: [] };
+        for (let round = 1; round <= 2; round++) {
+          const targets = shortHighWeight();
+          if (!targets.length) { diag.assurance.rounds.push({ round, target_threads: 0, recovered: 0 }); break; }
+          setPhase(`高权重保障第 ${round} 轮… ${targets.length} 楼待补`);
+          const beforeCounts = new Map(targets.map((t) => [t.comment.id, (t.comment.replies || []).length]));
+          await refreshSession();
+          await fetchSort(wantNewest);
+          checkGen();
+          await fetchSort(!wantNewest);
+          checkGen();
+          await pool(targets, 16, async (t) => { await fetchThreadReplies(t); }, () => gen !== runGen);
+          checkGen();
+          let recovered = 0;
+          for (const t of targets) recovered += (t.comment.replies || []).length - (beforeCounts.get(t.comment.id) || 0);
+          diag.assurance.rounds.push({ round, target_threads: targets.length, recovered });
+          if (recovered === 0) break;
+        }
+        const residual = shortHighWeight();
+        diag.assurance.high_weight_residual_threads = residual.length;
+        diag.assurance.high_weight_residual_missing = residual.reduce((s, t) => s + ((t.comment.reply_count || 0) - (t.comment.replies || []).length), 0);
+        subFetched = threads.reduce((s, t) => s + (t.comment.replies || []).length, 0);
 
         comments = threads.map((t) => ({
           id: t.comment.id, author: t.comment.author, author_id: t.comment.author_id,
@@ -997,6 +1064,8 @@
           orphans: comments.reduce((s, c) => { const ids = new Set(c.replies.map((r) => r.id)); return s + c.replies.filter((r) => r.parent !== c.id && !ids.has(r.parent)).length; }, 0),
           elapsed_seconds: Number(elapsed), retries: retryCount,
           sort: 'union',
+          like_mass: comments.reduce((s, c) => s + (c.like || 0) + c.replies.reduce((x, r) => x + (r.like || 0), 0), 0),
+          high_like_count: comments.reduce((s, c) => s + ((c.like || 0) >= 100 ? 1 : 0) + c.replies.filter((r) => (r.like || 0) >= 100).length, 0),
         },
         danmaku: [],
         subtitles: subRes.subtitles || null,
@@ -1018,6 +1087,7 @@
           reply_short_threads: diag.replyShortThreads || 0,
           reply_short_missing: diag.replyShortMissing || 0,
           reply_short_sample: diag.replyShortSample || null,
+          high_weight_assurance: diag.assurance || null,
           entity_sample_keys: diag.entitySampleKeys || null,
           entity_props_keys: diag.entityPropsKeys || null,
           entity_toolbar_keys: diag.entityToolbarKeys || null,
