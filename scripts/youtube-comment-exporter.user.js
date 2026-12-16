@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube 评论生态导出（Muse 工作流配套）
 // @namespace    muse.ecology-capture
-// @version      0.7.0
+// @version      0.8.0
 // @description  在 YouTube 视频页一键全量导出评论生态为 JSON（统一 schema ecology-capture/v1）：InnerTube continuation 分页抓全部一级评论 + 每楼全部回复 + 字幕轨转录 + 视频元信息，含覆盖对账与结构诊断。页面上下文同源请求，无配额。SPA 切视频自动取消并重置。
 // @match        https://www.youtube.com/*
 // @run-at       document-idle
@@ -567,6 +567,168 @@
   }
 
   // ---------- 主抓取 ----------
+  // ===== 权重预计算（0.8.0，云端 enrich_weights.py 参考实现的 1:1 移植）=====
+  // 目的：导出即带权重与生态汇总，喂给 AI 时免去重复统计，直接进入分析。
+  function parseAgeDays(s) {
+    s = s || '';
+    let m = s.match(/(\d+)\s*年/); if (m) return Number(m[1]) * 365;
+    m = s.match(/(\d+)\s*个月|(\d+)\s*月/); if (m) return Number(m[1] || m[2]) * 30;
+    m = s.match(/(\d+)\s*周/); if (m) return Number(m[1]) * 7;
+    m = s.match(/(\d+)\s*天/); if (m) return Number(m[1]);
+    if (/小时|分钟|秒/.test(s)) return 0;
+    return null;
+  }
+  function pctRank(sorted, v) {
+    if (!sorted.length) return 0;
+    let lo = 0, hi = sorted.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (sorted[mid] <= v) lo = mid + 1; else hi = mid; }
+    return Math.round(1000 * lo / sorted.length) / 10;
+  }
+  function normLog(x, mx) { return mx > 0 ? Math.round(10000 * Math.log1p(x) / Math.log1p(mx)) / 10000 : 0; }
+
+  function enrichWeights(comments, uploaderId) {
+    const all = [];
+    for (const t of comments) { all.push(t); for (const r of t.replies) all.push(r); }
+    const n = all.length;
+    const likesSorted = all.map((c) => c.like || 0).sort((a, b) => a - b);
+    const maxLike = likesSorted.length ? likesSorted[likesSorted.length - 1] : 0;
+    const authorN = new Map(), authorLikes = new Map(), authorName = new Map();
+    for (const c of all) {
+      const a = c.author_id || c.author;
+      authorN.set(a, (authorN.get(a) || 0) + 1);
+      authorLikes.set(a, (authorLikes.get(a) || 0) + (c.like || 0));
+      authorName.set(a, c.author);
+    }
+    const maxAuthorN = Math.max(0, ...authorN.values());
+    const handleToId = new Map();
+    for (const c of all) if (c.author) handleToId.set(c.author.replace(/^@/, '').toLowerCase(), c.author_id || c.author);
+    const mentionIn = new Map();
+    for (const c of all) {
+      const mn = (c.mention_name || '').replace(/^@/, '').toLowerCase();
+      if (mn && handleToId.has(mn)) { const id = handleToId.get(mn); mentionIn.set(id, (mentionIn.get(id) || 0) + 1); }
+    }
+    const maxMentionIn = Math.max(0, ...mentionIn.values());
+    const emojiRe = /[\u{1F300}-\u{1FAFF}\u2600-\u27BF]/gu;
+    const baseW = (c) => {
+      const like = c.like || 0;
+      const age = parseAgeDays(c.published_at);
+      const a = c.author_id || c.author;
+      const text = c.text || '';
+      return {
+        like_pct: pctRank(likesSorted, like),
+        like_w: normLog(like, maxLike),
+        author_n: authorN.get(a) || 0,
+        author_likes: authorLikes.get(a) || 0,
+        author_w: normLog(authorN.get(a) || 0, maxAuthorN),
+        mention_in: mentionIn.get(a) || 0,
+        mention_in_w: normLog(mentionIn.get(a) || 0, maxMentionIn),
+        age_days: age,
+        recency_w: age == null ? null : Math.round(10000 / (1 + age / 365)) / 10000,
+        text_len: text.length,
+        has_question: text.includes('?') || text.includes('？'),
+        has_exclaim: text.includes('!') || text.includes('！'),
+        emoji_n: (text.match(emojiRe) || []).length,
+      };
+    };
+    let maxThreadReplies = 0, maxThreadLikes = 0, maxUniqueRepliers = 0;
+    const metas = comments.map((t) => {
+      const by = new Map(t.replies.map((r) => [r.id, r]));
+      const children = new Map();
+      for (const r of t.replies) { if (!children.has(r.parent)) children.set(r.parent, []); children.get(r.parent).push(r.id); }
+      const depthOf = (r) => { let dep = 2, p = r.parent; const seen = new Set(); while (by.has(p) && !seen.has(p)) { seen.add(p); dep++; p = by.get(p).parent; } return dep; };
+      const subtree = (id) => { let cnt = 0, likes = 0; const stack = [...(children.get(id) || [])]; const seen = new Set(); while (stack.length) { const x = stack.pop(); if (seen.has(x) || !by.has(x)) continue; seen.add(x); cnt++; likes += by.get(x).like || 0; stack.push(...(children.get(x) || [])); } return [cnt, likes]; };
+      const uniq = new Set(t.replies.map((r) => r.author_id || r.author)).size;
+      const tl = (t.like || 0) + t.replies.reduce((s, r) => s + (r.like || 0), 0);
+      const maxDepth = t.replies.length ? Math.max(...t.replies.map(depthOf)) : 1;
+      maxThreadReplies = Math.max(maxThreadReplies, t.replies.length);
+      maxThreadLikes = Math.max(maxThreadLikes, tl);
+      maxUniqueRepliers = Math.max(maxUniqueRepliers, uniq);
+      return { by, depthOf, subtree, uniq, tl, maxDepth };
+    });
+    comments.forEach((t, i) => {
+      const { depthOf, subtree, uniq, tl, maxDepth } = metas[i];
+      const w = baseW(t);
+      const rc = t.replies.length;
+      w.depth = 1;
+      w.thread_replies = rc;
+      w.thread_unique_repliers = uniq;
+      w.thread_max_depth = maxDepth;
+      w.thread_likes = tl;
+      w.thread_w = Math.round(10000 * (0.4 * normLog(rc, maxThreadReplies) + 0.3 * normLog(tl, maxThreadLikes) + 0.3 * normLog(uniq, maxUniqueRepliers))) / 10000;
+      w.controversy = Math.round(1000 * rc / (1 + (t.like || 0))) / 1000;
+      w.score = Math.round(10000 * (0.35 * w.like_w + 0.35 * w.thread_w + 0.15 * w.author_w + 0.15 * (w.recency_w || 0))) / 10000;
+      t.weights = w;
+      let maxSub = 0;
+      for (const r of t.replies) maxSub = Math.max(maxSub, subtree(r.id)[0]);
+      for (const r of t.replies) {
+        const rw = baseW(r);
+        const [subN, subLikes] = subtree(r.id);
+        rw.depth = depthOf(r);
+        rw.subtree_n = subN;
+        rw.subtree_likes = subLikes;
+        rw.subtree_w = maxSub ? normLog(subN, maxSub) : 0;
+        rw.score = Math.round(10000 * (0.45 * rw.like_w + 0.25 * rw.subtree_w + 0.15 * rw.author_w + 0.15 * (rw.recency_w || 0))) / 10000;
+        r.weights = rw;
+      }
+    });
+    // 生态汇总
+    const pct = (q) => (n ? likesSorted[Math.min(n - 1, Math.floor(q * n))] : 0);
+    const depthDist = {};
+    for (const t of comments) { depthDist[1] = (depthDist[1] || 0) + 1; for (const r of t.replies) depthDist[r.weights.depth] = (depthDist[r.weights.depth] || 0) + 1; }
+    const threadsSorted = [...comments].sort((a, b) => b.weights.thread_w - a.weights.thread_w);
+    const texts = all.map((c) => c.text || '');
+    const words = new Map();
+    for (const tx of texts) {
+      for (const w of tx.toLowerCase().match(/[a-z]{3,}/g) || []) words.set(w, (words.get(w) || 0) + 1);
+      for (const seg of tx.match(/[\u4e00-\u9fff]{2,}/g) || []) for (let i = 0; i < seg.length - 1; i++) { const b = seg.slice(i, i + 2); words.set(b, (words.get(b) || 0) + 1); }
+    }
+    const stop = new Set(['的了','是的','不是','没有','什么','一个','这个','就是','真的','觉得','可以','这样','因为','所以','但是','如果','还是','已经','知道','看到','the','and','you','this','that','with','for','are','was','have','just','like','video','thanks','thank']);
+    const kw = [...words.entries()].sort((a, b) => b[1] - a[1]).filter(([w]) => !stop.has(w)).slice(0, 30);
+    const langOf = (t) => /[\u3040-\u30ff]/.test(t) ? 'ja' : /[\uac00-\ud7a3]/.test(t) ? 'ko' : /[\u4e00-\u9fff]/.test(t) ? 'zh' : /[a-zA-Z]/.test(t) ? 'latin' : 'other';
+    const langs = {}, times = {};
+    for (const c of all) {
+      const l = langOf(c.text || ''); langs[l] = (langs[l] || 0) + 1;
+      const a = parseAgeDays(c.published_at);
+      const b = a == null ? 'unknown' : a <= 7 ? '<=1w' : a <= 30 ? '<=1m' : a <= 365 ? '<=1y' : Math.floor(a / 365) + 'y';
+      times[b] = (times[b] || 0) + 1;
+    }
+    const dupMap = new Map();
+    for (const t of texts) if (t.length >= 4) dupMap.set(t, (dupMap.get(t) || 0) + 1);
+    let dupN = 0; for (const v of dupMap.values()) if (v > 1) dupN += v - 1;
+    const topN = (m, k) => [...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, k).map(([a, c]) => [authorName.get(a) || a, c]);
+    const summary = {
+      totals: { comments: n, top_level: comments.length, replies: n - comments.length, unique_authors: authorN.size, authors_ge3: [...authorN.values()].filter((v) => v >= 3).length, threads_with_replies: comments.filter((t) => t.replies.length).length },
+      like_distribution: { median: pct(0.5), p90: pct(0.9), p99: pct(0.99), max: maxLike, zero_ratio: n ? Math.round(1000 * likesSorted.filter((x) => x === 0).length / n) / 1000 : 0 },
+      depth_distribution: depthDist,
+      top_threads: threadsSorted.slice(0, 10).map((t) => ({ id: t.id, author: t.author, like: t.like || 0, replies: t.weights.thread_replies, max_depth: t.weights.thread_max_depth, thread_w: t.weights.thread_w, controversy: t.weights.controversy, excerpt: (t.text || '').slice(0, 80) })),
+      top_authors_by_count: topN(authorN, 10),
+      top_authors_by_likes: topN(authorLikes, 10),
+      most_mentioned: topN(mentionIn, 10),
+      keywords: kw,
+      language_mix: langs,
+      time_buckets: times,
+      text_stats: { avg_len: n ? Math.round(10 * texts.reduce((s, t) => s + t.length, 0) / n) / 10 : 0, dup_ratio: n ? Math.round(1000 * dupN / n) / 1000 : 0, question_ratio: n ? Math.round(1000 * texts.filter((t) => t.includes('?') || t.includes('？')).length / n) / 1000 : 0, exclaim_ratio: n ? Math.round(1000 * texts.filter((t) => t.includes('!') || t.includes('！')).length / n) / 1000 : 0 },
+      uploader_interaction: { uploader_comments: all.filter((c) => c.author_id === uploaderId).length, pinned: comments.filter((t) => t.is_pinned).length, hearted: all.filter((c) => c.is_hearted).length },
+      reading_guide: 'weights.score ranks comments for attention; thread_w ranks discussion threads; controversy flags contested threads (many replies, few likes); like_pct is the like percentile. ecology_summary aggregates are precomputed so analysis can start from them.',
+    };
+    const meta = {
+      version: 'weights/v1',
+      formula: {
+        like_pct: 'percentile rank of like among all comments (0-100)',
+        like_w: 'ln(1+like)/ln(1+max_like)',
+        thread_w: '0.4*norm_log(replies)+0.3*norm_log(thread_likes)+0.3*norm_log(unique_repliers)',
+        controversy: 'thread_replies/(1+like); high = many replies, few likes (contested)',
+        subtree_w: 'norm_log(descendant count within thread)',
+        author_w: 'norm_log(author comment count in this video)',
+        mention_in_w: 'norm_log(times author is @-mentioned)',
+        recency_w: '1/(1+age_days/365)',
+        score_top: '0.35*like_w+0.35*thread_w+0.15*author_w+0.15*recency_w',
+        score_reply: '0.45*like_w+0.25*subtree_w+0.15*author_w+0.15*recency_w',
+      },
+    };
+    return { summary, meta };
+  }
+
   async function exportAll(btn, wantNewest, subtitlesOnly) {
     btn.disabled = true;
     retryCount = 0;
@@ -811,6 +973,11 @@
       }
       const elapsed = ((performance.now() - t0) / 1000).toFixed(1);
       const meta = diag.meta || {};
+      // 0.8.0：权重预计算（云端 enrich_weights.py 参考实现 1:1 移植，parity 已测）
+      let enrichRes = null;
+      if (!subtitlesOnly && comments.length) {
+        try { enrichRes = enrichWeights(comments, meta.author_id || null); } catch (e) { diag.enrichError = String(e && e.message || e); }
+      }
       const payload = {
         schema: 'ecology-capture/v1',
         platform: 'youtube',
@@ -827,7 +994,7 @@
           fetched_total: comments.length + subFetched,
           gap: reported == null ? null : reported - (comments.length + subFetched),
           top_level: comments.length, replies: subFetched,
-          orphans: comments.reduce((s, c) => s + c.replies.filter((r) => r.parent !== c.id).length, 0),
+          orphans: comments.reduce((s, c) => { const ids = new Set(c.replies.map((r) => r.id)); return s + c.replies.filter((r) => r.parent !== c.id && !ids.has(r.parent)).length; }, 0),
           elapsed_seconds: Number(elapsed), retries: retryCount,
           sort: 'union',
         },
@@ -865,6 +1032,9 @@
           sort_items: diag.sortItems || null,
           client_version: ctx.client && ctx.client.clientVersion,
         },
+        ecology_summary: enrichRes ? enrichRes.summary : null,
+        weights_meta: enrichRes ? enrichRes.meta : null,
+        enrich_error: diag.enrichError || null,
         comments,
       };
       const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
