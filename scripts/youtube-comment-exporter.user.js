@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube 评论生态导出（Muse 工作流配套）
 // @namespace    muse.ecology-capture
-// @version      0.6.2
+// @version      0.7.0
 // @description  在 YouTube 视频页一键全量导出评论生态为 JSON（统一 schema ecology-capture/v1）：InnerTube continuation 分页抓全部一级评论 + 每楼全部回复 + 字幕轨转录 + 视频元信息，含覆盖对账与结构诊断。页面上下文同源请求，无配额。SPA 切视频自动取消并重置。
 // @match        https://www.youtube.com/*
 // @run-at       document-idle
@@ -332,6 +332,12 @@
       } else if (m.payload && !diag.mutationPayloadTypes) {
         diag.mutationPayloadTypes = Object.keys(m.payload);
       }
+      const tb = m.payload && m.payload.engagementToolbarStateEntityPayload;
+      if (tb) {
+        if (!map._toolbar) map._toolbar = new Map();
+        if (tb.key) map._toolbar.set(tb.key, tb);
+        if (m.entityKey) map._toolbar.set(m.entityKey, tb);
+      }
     }
     return map;
   }
@@ -363,7 +369,7 @@
   let likeEmptyZero = 0;
   let likeParseFail = 0;
   function parseLike(raw) {
-    if (raw == null || raw === '') { likeEmptyZero++; return 0; }
+    if (raw == null || String(raw).trim() === '') { likeEmptyZero++; return 0; } // likeCountNotliked=' ' 即 0 赞（云端实测）
     const n = parseCount(raw);
     if (n == null) { likeParseFail++; return null; }
     return n;
@@ -406,7 +412,7 @@
     const mention = mentionFromCommandRuns(content);
     const m = text.match(/^@([\w.\-]{2,60})/);
     const ed = splitEdited(props.publishedTime || runsText(props.publishedTimeText) || '');
-    const hearted = Object.keys(toolbar).some((k) => /heart/i.test(k) && toolbar[k]);
+    const hearted = false; // 红心由 toolbar 状态实体 heartState 判定（parseThread 注入）；toolbar 含 heartActiveTooltip 等键名不可作判据
     return {
       id: props.commentId || p.key || null,
       author: author.displayName || runsText(author.authorText) || '',
@@ -437,6 +443,8 @@
       else { diag.parseFailures++; return null; }
       if (vm.toolbar && vm.toolbar.replyCount != null) comment.reply_count = parseCount(vm.toolbar.replyCount);
       if (vm.pinnedText) comment.is_pinned = true;
+      const tstate = entities._toolbar && entities._toolbar.get(vm.toolbarStateKey || vm.commentKey);
+      if (tstate) comment.is_hearted = tstate.heartState === 'TOOLBAR_HEART_STATE_HEARTED';
     } else if (c.commentViewModel) {
       const ent = entities.get(c.commentViewModel.commentKey);
       if (ent) comment = parseEntity(ent);
@@ -444,13 +452,28 @@
     }
     if (!comment || !comment.id) { diag.parseFailures++; return null; }
     if (!diag.threadSampleKeys) diag.threadSampleKeys = Object.keys(thread);
-    let repliesToken = null;
+    // 0.7.0 云端对齐：commentRepliesRenderer.subThreads 内嵌着已展开的子楼
+    // （commentThreadRenderer 列表 + continuation），必须递归展开（yt-dlp 同款做法），
+    // 只取 continuation token 会丢深层回复（用户实测 17,692 vs 云端 18,074 的差额主因）
+    const repliesTokens = [];
+    const embedded = [];
     const rr = thread.replies && thread.replies.commentRepliesRenderer;
     if (rr) {
-      const cir = find(rr, (o) => o.continuationItemRenderer);
-      if (cir) repliesToken = tokenFromCir(cir.continuationItemRenderer);
+      for (const st of rr.subThreads || []) {
+        if (st.commentThreadRenderer) {
+          const sub = parseThread(st.commentThreadRenderer, entities, diag);
+          if (sub) embedded.push(sub);
+        } else if (st.continuationItemRenderer) {
+          const tok = tokenFromCir(st.continuationItemRenderer);
+          if (tok) repliesTokens.push(tok);
+        }
+      }
+      if (!repliesTokens.length && !embedded.length) {
+        const cir = find(rr, (o) => o.continuationItemRenderer);
+        if (cir) { const tok = tokenFromCir(cir.continuationItemRenderer); if (tok) repliesTokens.push(tok); }
+      }
     }
-    return { comment, repliesToken };
+    return { comment, repliesTokens, embedded };
   }
 
   function parseReplyItem(item, entities, diag) {
@@ -612,8 +635,11 @@
                 threads.push(parsed);
                 added++;
               } else {
-                // 并集补全：回复 token 与 reply_count 取更全的一份
-                if (!prev.repliesToken && parsed.repliesToken) prev.repliesToken = parsed.repliesToken;
+                // 并集补全（0.7.0）：两序的回复 token 全保留（不同序给的回复子集不同，
+                // 云端实测热门序 27 vs 最新序 30），内嵌子楼按 id 合并，reply_count 取大者
+                for (const tok of parsed.repliesTokens) if (!prev.repliesTokens.includes(tok)) prev.repliesTokens.push(tok);
+                const haveEmb = new Set(prev.embedded.map((e) => e.comment.id));
+                for (const e of parsed.embedded) if (!haveEmb.has(e.comment.id)) prev.embedded.push(e);
                 const prc = prev.comment.reply_count || 0;
                 const nrc = parsed.comment.reply_count || 0;
                 if (nrc > prc) prev.comment.reply_count = nrc;
@@ -678,17 +704,34 @@
         diag.pages = diag.sortRuns.reduce((s, r) => s + r.pages, 0);
         if (threads.length === 0) throw new Error('未抓到任何评论（评论可能关闭或页面未加载完）');
 
-        // 回复：按楼并行。YouTube 回复为扁平二级（回复的回复靠 @mention 标记），parent=root。
+        // 回复（0.7.0 云端对齐）：BFS 展开——队列元素为 (token, parentId)；
+        // 内嵌子楼先入账并展开其 token；回复条目若是 commentThreadRenderer 按子楼递归。
+        // parent 记录真实父级（回复的回复），root 为一级楼 id。
         let doneThreads = 0;
-        const withReplies = threads.filter((t) => t.repliesToken);
+        const withReplies = threads.filter((t) => t.repliesTokens.length || t.embedded.length);
         await pool(withReplies, 16, async (t) => {
-          const subsById = new Map();
-          let rtok = t.repliesToken;
+          const subsById = new Map(); // id -> {...comment, _parent}
+          const addSub = (c, parentId) => {
+            if (c && c.id && c.id !== t.comment.id && !subsById.has(c.id)) { c._parent = parentId; subsById.set(c.id, c); return true; }
+            return false;
+          };
+          const queue = [];
           const seenR = new Set();
           let rpages = 0;
+          const expandEmbedded = (embList, parentId) => {
+            for (const e of embList || []) {
+              if (addSub(e.comment, parentId)) {
+                for (const tok of e.repliesTokens) queue.push([tok, e.comment.id]);
+                expandEmbedded(e.embedded, e.comment.id);
+              }
+            }
+          };
+          expandEmbedded(t.embedded, t.comment.id);
+          for (const tok of t.repliesTokens) queue.push([tok, t.comment.id]);
           try {
-            while (rtok && !stopFlag && gen === runGen) {
-              if (seenR.has(rtok) || rpages >= 30) break;
+            while (queue.length && !stopFlag && gen === runGen) {
+              const [rtok, parentId] = queue.shift();
+              if (seenR.has(rtok) || rpages >= 500) continue;
               seenR.add(rtok);
               const rresp = await post({ continuation: rtok });
               rpages++;
@@ -700,18 +743,26 @@
               for (const it of ritems) {
                 diag.itemTypes.add(Object.keys(it)[0]);
                 if (!diag.replyItemSampleKeys) diag.replyItemSampleKeys = Object.keys(it);
+                if (it.commentThreadRenderer) {
+                  const sub = parseThread(it.commentThreadRenderer, entities, diag);
+                  if (sub && addSub(sub.comment, parentId)) {
+                    added++;
+                    for (const tok of sub.repliesTokens) queue.push([tok, sub.comment.id]);
+                    expandEmbedded(sub.embedded, sub.comment.id);
+                  }
+                  continue;
+                }
                 const rc = parseReplyItem(it, entities, diag);
-                if (rc && rc.id && !subsById.has(rc.id)) { subsById.set(rc.id, rc); added++; }
+                if (addSub(rc, parentId)) added++;
               }
               if (added === 0) {
                 const deep = deepCollectReplies(rresp, entities, diag);
-                for (const rc of deep) {
-                  if (rc && rc.id && rc.id !== t.comment.id && !subsById.has(rc.id)) { subsById.set(rc.id, rc); added++; }
-                }
+                for (const rc of deep) if (addSub(rc, parentId)) added++;
                 if (added > 0) diag.replyDeepFallback++;
               }
-              rtok = nextToken(ritems, rresp, diag);
-              if (added === 0 && rtok) { diag.replyZeroPages++; break; }
+              const ntok = nextToken(ritems, rresp, diag);
+              if (ntok) queue.push([ntok, parentId]);
+              if (added === 0 && ntok) diag.replyZeroPages++;
             }
           } catch (e) {
             diag.replyErrors++;
@@ -731,7 +782,7 @@
               id: s.id, author: s.author, author_id: s.author_id, text: s.text,
               like: s.like, published_at: s.published_at,
               is_edited: !!s.is_edited, is_pinned: !!s.is_pinned, is_hearted: !!s.is_hearted,
-              parent: t.comment.id,
+              parent: s._parent || t.comment.id,
               root: t.comment.id,
               mention_channel: s.mention_channel, mention_name: s.mention_name,
             };
