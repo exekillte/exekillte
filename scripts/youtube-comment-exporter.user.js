@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube 评论生态导出（Muse 工作流配套）
 // @namespace    muse.ecology-capture
-// @version      0.5.0
+// @version      0.5.1
 // @description  在 YouTube 视频页一键全量导出评论生态为 JSON（统一 schema ecology-capture/v1）：InnerTube continuation 分页抓全部一级评论 + 每楼全部回复 + 字幕轨转录 + 视频元信息，含覆盖对账与结构诊断。页面上下文同源请求，无配额。SPA 切视频自动取消并重置。
 // @match        https://www.youtube.com/*
 // @run-at       document-idle
@@ -557,6 +557,7 @@
         token = nextToken(items);
         diag.pages = 1;
         const seenTokens = new Set();
+        let zeroStreak = 0;
         while (token) {
           checkGen();
           if (seenTokens.has(token)) { diag.tokenLoop = true; break; }
@@ -567,7 +568,14 @@
           const added = collect(resp, items);
           diag.pages++;
           token = nextToken(items);
-          if (added === 0 && token) { diag.zeroNewPage = diag.pages; break; }
+          // 零新增页容忍：热门序分页偶有整页重复/解析落空，连续 3 页零新增才停（防提前截断）
+          if (added === 0 && token) {
+            zeroStreak++;
+            diag.zeroNewStreak = zeroStreak;
+            if (zeroStreak >= 3) { diag.zeroNewPage = diag.pages; break; }
+          } else {
+            zeroStreak = 0;
+          }
           const secs = ((performance.now() - t0) / 1000).toFixed(0);
           btn.textContent = `抓一级… ${threads.length} 楼 · ${secs}s · 重试 ${retryCount}`;
         }
@@ -669,6 +677,9 @@
           token_source: diag.tokenSource || null,
           stale_initial_data: diag.staleInitialData || null,
           token_loop: !!diag.tokenLoop, page_cap: !!diag.pageCap,
+          zero_new_page: diag.zeroNewPage || null, zero_new_streak: diag.zeroNewStreak || 0,
+          fresh_token_miss: !!diag.freshTokenMiss, fresh_token_error: diag.freshTokenError || null,
+          html_token_miss: !!diag.htmlTokenMiss, html_token_error: diag.htmlTokenError || null,
           caption_source: diag.captionSource || null,
           entity_sample_keys: diag.entitySampleKeys || null,
           entity_props_keys: diag.entityPropsKeys || null,
