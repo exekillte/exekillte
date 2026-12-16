@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube 评论生态导出（Muse 工作流配套）
 // @namespace    muse.ecology-capture
-// @version      0.4.0
+// @version      0.5.0
 // @description  在 YouTube 视频页一键全量导出评论生态为 JSON（统一 schema ecology-capture/v1）：InnerTube continuation 分页抓全部一级评论 + 每楼全部回复 + 字幕轨转录 + 视频元信息，含覆盖对账与结构诊断。页面上下文同源请求，无配额。SPA 切视频自动取消并重置。
 // @match        https://www.youtube.com/*
 // @run-at       document-idle
@@ -162,34 +162,55 @@
 
   // 评论区 token：优先用当前 videoId 现取（SPA 后 ytInitialData 是旧视频的，B 站串话教训），
   // ytInitialData 仅作兜底且必须核对其中 videoId 与 URL 一致。
+  function tokenFromData(data) {
+    const sec = find(data, (o) => o.itemSectionRenderer && o.itemSectionRenderer.targetId === 'comments-section');
+    const cir = sec && find(sec, (o) => o.continuationItemRenderer);
+    return cir ? cir.continuationItemRenderer.continuationEndpoint.continuationCommand.token : null;
+  }
+
   async function commentsSectionToken(post, videoId, diag) {
-    try {
-      const resp = await post({ videoId });
-      diag.meta = extractMeta(resp);
-      const sec = find(resp, (o) => o.itemSectionRenderer && o.itemSectionRenderer.targetId === 'comments-section');
-      const cir = sec && find(sec, (o) => o.continuationItemRenderer);
-      if (cir) {
-        diag.tokenSource = 'fresh-next';
-        return cir.continuationItemRenderer.continuationEndpoint.continuationCommand.token;
+    // 1) fresh next，最多 3 次（页面刚刷新/网络抖动时单次易失败）
+    for (let i = 0; i < 3; i++) {
+      try {
+        const resp = await post({ videoId });
+        if (!diag.meta) diag.meta = extractMeta(resp);
+        const tok = tokenFromData(resp);
+        if (tok) { diag.tokenSource = 'fresh-next'; return tok; }
+        diag.freshTokenMiss = true;
+      } catch (e) {
+        diag.freshTokenError = e.message;
       }
-      diag.freshTokenMiss = true;
-    } catch (e) {
-      diag.freshTokenError = e.message;
+      await new Promise((res) => setTimeout(res, 1000));
     }
+    // 2) ytInitialData 兜底：用权威字段核对视频一致性（currentVideoEndpoint / playerResponse），
+    //    不再用「第一个 11 位 videoId」（相关视频 id 会误判为过期数据）
     const data = window.ytInitialData;
     if (data) {
-      const vidHolder = find(data, (o) => typeof o.videoId === 'string' && o.videoId.length === 11);
-      if (!vidHolder || vidHolder.videoId === videoId) {
+      const authVid =
+        (data.currentVideoEndpoint && data.currentVideoEndpoint.watchEndpoint && data.currentVideoEndpoint.watchEndpoint.videoId) ||
+        (window.ytInitialPlayerResponse && window.ytInitialPlayerResponse.videoDetails && window.ytInitialPlayerResponse.videoDetails.videoId) ||
+        null;
+      if (!authVid || authVid === videoId) {
         if (!diag.meta) diag.meta = extractMeta(data);
-        const sec = find(data, (o) => o.itemSectionRenderer && o.itemSectionRenderer.targetId === 'comments-section');
-        const cir = sec && find(sec, (o) => o.continuationItemRenderer);
-        if (cir) {
-          diag.tokenSource = 'ytInitialData';
-          return cir.continuationItemRenderer.continuationEndpoint.continuationCommand.token;
-        }
+        const tok = tokenFromData(data);
+        if (tok) { diag.tokenSource = 'ytInitialData'; return tok; }
       } else {
-        diag.staleInitialData = vidHolder.videoId;
+        diag.staleInitialData = authVid;
       }
+    }
+    // 3) 终极兜底：同源拉 watch 页 HTML，解析其中的 ytInitialData
+    try {
+      const html = await fetchText(`https://www.youtube.com/watch?v=${videoId}`);
+      const m = html.match(/var ytInitialData = (\{.*?\});<\/script>/s) || html.match(/ytInitialData\s*=\s*(\{.*?\});/s);
+      if (m) {
+        const parsed = JSON.parse(m[1]);
+        if (!diag.meta) diag.meta = extractMeta(parsed);
+        const tok = tokenFromData(parsed);
+        if (tok) { diag.tokenSource = 'watch-html'; return tok; }
+      }
+      diag.htmlTokenMiss = true;
+    } catch (e) {
+      diag.htmlTokenError = e.message;
     }
     return null;
   }
@@ -554,7 +575,7 @@
         // 回复：按楼并行。YouTube 回复为扁平二级（回复的回复靠 @mention 标记），parent=root。
         let doneThreads = 0;
         const withReplies = threads.filter((t) => t.repliesToken);
-        await pool(withReplies, 8, async (t) => {
+        await pool(withReplies, 16, async (t) => {
           const subsById = new Map();
           let rtok = t.repliesToken;
           const seenR = new Set();
